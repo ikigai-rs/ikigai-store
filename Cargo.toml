@@ -538,6 +538,8 @@ ikigai-conformance = "0.15.0"
 # 0.3.0 matches core 0.3.0 (the scoped content store, ledger #2965).
 # 0.4.0 matches core 0.4.0 (scope opacity, structured denials; the cascade, ledger #3933).
 ikigai-vocab = "0.4.0"
+# Exercise retry and circuit-breaker behavior on the core 0.4 line.
+ikigai-throttle = "0.6"
 
 # The peak-memory harness for `urn:iki:store:dump` (ledger #1732): it measures a RocksDB store, so
 # it needs `persistent`. ⚠ `required-features` hides a target from `--all-targets` unless the
