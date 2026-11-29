@@ -1227,7 +1227,8 @@ two into one shared module):
 2. **A deadline, and the caller is answered at it**, with a typed `Error::OverBudget` naming
    the budget — never later, never a partial answer — which nothing in a retry chain repeats
    and no circuit breaker counts (since 0.6.5, ledger #4504; an update refused while still
-   waiting for the writes ahead of it is `Error::Timeout`, since that wait may clear). The evaluation is cancelled, and this
+   waiting for the writes ahead of it is `Error::Timeout`, since that wait may clear). The
+   evaluation is cancelled, and this
    crate's serializers check the token between rows. **An update that runs out of time
    writes nothing**, then or later: its transaction commits only while the caller is still
    waiting, under the lock the caller takes to give up.

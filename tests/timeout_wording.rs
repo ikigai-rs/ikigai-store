@@ -1,7 +1,7 @@
 //! A timeout's advice names only an argument the caller can actually pass (ledger #1383).
 //!
 //! The claim (from ikigai-rs/ikigai-markdown PR 12): an [`EvaluationBudget`] consumer's
-//! `Error::Timeout` tells its caller that "a request's `budget=` can only lower it", but
+//! `Error::OverBudget` tells its caller that "a request's `budget=` can only lower it", but
 //! `budget=` is an argument only this store's own doors accept. No consumer passes a
 //! `requested` bound (intray, shacl, layers and markdown all pass `None`), so the sentence
 //! names an argument their callers cannot send, and markdown rewrote it in its own words.
@@ -49,7 +49,7 @@ fn timeout_sentence(budget: &EvaluationBudget) -> String {
     }
     match result {
         Err(Error::OverBudget { detail: message }) => message,
-        other => panic!("expected a Timeout, got {other:?}"),
+        other => panic!("expected OverBudget, got {other:?}"),
     }
 }
 
@@ -119,10 +119,10 @@ fn the_doors_name_their_budget_argument() {
              The budget is set by the host, and a request's `budget=` can only lower it."
         ),
         Ok(rep) => panic!(
-            "expected a Timeout, got {}",
+            "expected OverBudget, got {}",
             common::not_slow_enough(rep.bytes.len())
         ),
-        other => panic!("expected a Timeout, got {other:?}"),
+        other => panic!("expected OverBudget, got {other:?}"),
     }
     // Let the stopped worker end before the store is dropped.
     let start = std::time::Instant::now();
