@@ -1,7 +1,10 @@
 //! Pin SPARQL `NOW()` to the invocation's instant when it has one (ledger #4284).
 //!
 //! Detect calls on the parsed algebra, so a comment, literal, or IRI mentioning `NOW()`
-//! does not affect caching. An answer computed from a temporal corridor's pinned instant is
+//! does not make an answer uncached here. The clock is read only for a query whose text may
+//! call `NOW()` ([`may_call_now`], ledger #4684), and that scan is coarser: a `now` in a
+//! comment or a string reads it too, which from ikigai-core ledger #4680 on leaves that
+//! answer uncached. An answer computed from a temporal corridor's pinned instant is
 //! cacheable, and one computed from a live clock is not (ledger #4286, [`instant`]).
 //!
 //! The pattern and expression matches are exhaustive on purpose: a new variant is a compile
@@ -35,11 +38,43 @@ pub(crate) struct NowInstant {
     pub(crate) pinned: bool,
 }
 
-/// Read [`NowInstant`] for `inv`.
-pub(crate) fn instant(inv: &Invocation<'_>) -> NowInstant {
+/// Read [`NowInstant`] for `inv`, but only for a query that may call `NOW()`
+/// ([`may_call_now`]): from ikigai-core ledger #4680 on, reading [`Invocation::now`] makes the
+/// answer uncacheable, so a query without `NOW()` must not read it (ledger #4684). For one
+/// that does not, the instant is `None` and nothing is pinned, which no answer reads.
+pub(crate) fn instant(inv: &Invocation<'_>, query: &str) -> NowInstant {
+    if !may_call_now(query) {
+        return NowInstant {
+            time: None,
+            pinned: false,
+        };
+    }
+    // `now()`, not `pinned_now()`: the literal is the clock `NOW()` means, live content unless
+    // it equals the corridor's pinned instant (a `FixedClock` corridor), which is cacheable.
     let time = inv.now();
     let pinned = time.is_some() && inv.pinned_now() == time;
     NowInstant { time, pinned }
+}
+
+/// Whether the text of a SPARQL query may call `NOW()`, read before it is parsed so the clock
+/// is read only on the branch that needs it (ledger #4684). Conservative: `true` for any
+/// `now` that is not part of a longer name, variable or prefixed name (so for one in a
+/// string, an IRI path segment or a comment too), and for any `\u` or `\U` escape, which the
+/// parser decodes before it reads a token. A `false` here means the parsed query has no call;
+/// should it ever be wrong, [`pin_query`] still finds the call, leaves it on Oxigraph's wall
+/// clock, and the door answers uncached.
+pub(crate) fn may_call_now(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    let part_of_a_name_before =
+        |b: u8| b.is_ascii_alphanumeric() || b"_:?$".contains(&b) || b >= 0x80;
+    let part_of_a_name_after =
+        |b: u8| b.is_ascii_alphanumeric() || b"_-.:".contains(&b) || b >= 0x80;
+    (1..bytes.len()).any(|i| bytes[i - 1] == b'\\' && matches!(bytes[i], b'u' | b'U'))
+        || (0..bytes.len().saturating_sub(2)).any(|i| {
+            bytes[i..i + 3].eq_ignore_ascii_case(b"now")
+                && (i == 0 || !part_of_a_name_before(bytes[i - 1]))
+                && bytes.get(i + 3).is_none_or(|&b| !part_of_a_name_after(b))
+        })
 }
 
 /// Rewrite all calls when a clock is available, and report whether the original query
@@ -267,6 +302,31 @@ mod tests {
             "SELECT ?s WHERE { ?s ?p ?o FILTER(COALESCE(?o, IF(true, STR(NOW()), \"x\")) != \"\") }",
         ] {
             assert!(calls(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn every_call_is_seen_in_the_text() {
+        for text in [
+            "SELECT (NOW() AS ?t) WHERE {}",
+            "SELECT (now () AS ?t) WHERE {}",
+            "SELECT ?t WHERE { BIND(-NOW() AS ?t) }",
+            "SELECT ?t WHERE { BIND(NOW#c\n() AS ?t) }",
+            "SELECT ?t WHERE { BIND(\\u004EOW() AS ?t) }",
+            "SELECT ?t WHERE { BIND(N\\u004fW() AS ?t) }",
+            "SELECT ?s WHERE { ?s ?p ?o } ORDER BY NOW()",
+        ] {
+            assert!(may_call_now(text), "{text}");
+        }
+        for text in [
+            "SELECT ?s WHERE { ?s ?p ?o }",
+            "SELECT ?now WHERE { <urn:now> ?p $now }",
+            "PREFIX ex: <urn:ex:> SELECT ?s WHERE { ?s ex:now ex:nowhere . ?s ex:a_now ?o }",
+            "SELECT ?s WHERE { ?s <urn:p> ?o } # known",
+        ] {
+            assert!(!may_call_now(text), "{text}");
+            let mut parsed = spargebra::SparqlParser::new().parse_query(text).unwrap();
+            assert!(!pin_query(&mut parsed, None), "{text}");
         }
     }
 
