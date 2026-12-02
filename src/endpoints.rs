@@ -643,8 +643,9 @@ impl Endpoint for QueryEndpoint {
                 // stop between rows. `src/budget.rs` has the numbers and the limits.
                 let this = self.clone();
                 let text = query.to_string();
-                // `NOW()`'s instant, and whether a temporal corridor pins it (ledger #4286).
-                let clock = crate::now::instant(inv);
+                // `NOW()`'s instant, and whether a temporal corridor pins it (ledger #4286),
+                // read only for a query that may call `NOW()` (ledger #4684).
+                let clock = crate::now::instant(inv, query);
                 let confined = target.clone();
                 let requested = crate::budget::inline_bound(inv, "budget")?;
                 // ★ …and within this caller's answer SIZE (ledger #970): rows (triples for a
