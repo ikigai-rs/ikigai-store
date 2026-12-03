@@ -657,76 +657,73 @@ impl Endpoint for QueryEndpoint {
                     crate::budget::inline_bound(inv, "max_bytes")?,
                     self.store.answer_budget().for_capability(inv.capability),
                 )?;
-                let (media, bytes, reads_a_live_clock, not_repeatable) = self.store.evaluate(
-                    query,
-                    false,
-                    inv.capability,
-                    requested,
-                    move |deadline| {
-                        let query = text.as_str();
-                        let as_type = as_type.as_deref();
-                        // ★ Parsed by the parser oxigraph uses, measured, and only then
-                        // handed to oxigraph: its planner cannot be cancelled, so the
-                        // algebra is bounded before it plans (ledger #964, `src/budget.rs`).
-                        let mut parsed = spargebra::SparqlParser::new()
-                            .parse_query(query)
-                            .map_err(|e| Error::InvalidArgument {
-                                name: "query".to_string(),
-                                detail: format!("not a SPARQL query: {e}"),
-                            })?;
-                        crate::budget::check_query(&parsed, "query")?;
-                        // ★ No `SERVICE`, refused by name before evaluation, and an evaluator
-                        // that refuses one itself in every build (ledger #1083,
-                        // `src/service.rs`): in a host with `oxigraph/http-client` on, a plain
-                        // evaluator turns `SERVICE <http://…>` into an ungated request.
-                        crate::service::refuse_service(&parsed, "query")?;
-                        // Look for volatile calls before `NOW()` is rewritten to a literal
-                        // (ledger #4418, `src/repeatable.rs`). A `NOW()` pinned by a temporal
-                        // corridor is not volatile: the cache key holds its instant.
-                        let not_repeatable =
-                            crate::repeatable::why_not_cacheable(&parsed, clock.pinned);
-                        // Detected on the original query, then rewritten. Only a live clock
-                        // keeps the answer out of the cache (ledger #4286).
-                        let reads_a_live_clock =
-                            crate::now::pin_query(&mut parsed, clock.time) && !clock.pinned;
-                        // ★ A constant `GRAPH <iri>` outside the set is refused, not answered
-                        // empty (ledger #388). `confine` already keeps it unreachable; this is
-                        // about telling a caller who mistyped an IRI or left a graph out of
-                        // `graph=`, who otherwise gets silence that looks like an empty graph.
-                        if let Some(target) = &confined {
-                            let outside = crate::scope::graphs_outside(&parsed, target);
-                            if !outside.is_empty() {
-                                return Err(outside_refusal(&outside, target, this.form));
-                            }
-                        }
-                        // Read only by the refusal of a binding, so only measured when there
-                        // is one (ledger #149).
-                        let hidden = if bound.is_empty() {
-                            Default::default()
-                        } else {
-                            crate::sparql::only_inside_exists_or_minus(&parsed)
-                        };
-                        let mut prepared = crate::service::evaluator()
-                            .with_cancellation_token(deadline.token())
-                            .for_query(parsed);
-                        if let Some(target) = &confined {
-                            // ⚠ `FROM` / `FROM NAMED` is a SECOND way to name a dataset. It could
-                            // not widen the scope — `confine` overwrites the specification the
-                            // parser built from it — but answering `FROM <other>` with this
-                            // graph's rows would label one tenant's data with another's graph
-                            // name, so it is refused rather than silently overridden.
-                            if crate::scope::names_its_own_dataset(&prepared) {
-                                let from: String = target
-                                    .iter()
-                                    .map(|g| format!("FROM <{}> ", g.as_str()))
-                                    .collect();
-                                let named: Vec<String> = target
-                                    .iter()
-                                    .map(|g| format!("FROM NAMED <{}>", g.as_str()))
-                                    .collect();
-                                return Err(Error::InvalidArgument {
+                let (media, bytes, reads_a_live_clock, not_repeatable) =
+                    self.store
+                        .evaluate(inv, query, false, requested, move |deadline| {
+                            let query = text.as_str();
+                            let as_type = as_type.as_deref();
+                            // ★ Parsed by the parser oxigraph uses, measured, and only then
+                            // handed to oxigraph: its planner cannot be cancelled, so the
+                            // algebra is bounded before it plans (ledger #964, `src/budget.rs`).
+                            let mut parsed = spargebra::SparqlParser::new()
+                                .parse_query(query)
+                                .map_err(|e| Error::InvalidArgument {
                                     name: "query".to_string(),
-                                    detail: format!(
+                                    detail: format!("not a SPARQL query: {e}"),
+                                })?;
+                            crate::budget::check_query(&parsed, "query")?;
+                            // ★ No `SERVICE`, refused by name before evaluation, and an evaluator
+                            // that refuses one itself in every build (ledger #1083,
+                            // `src/service.rs`): in a host with `oxigraph/http-client` on, a plain
+                            // evaluator turns `SERVICE <http://…>` into an ungated request.
+                            crate::service::refuse_service(&parsed, "query")?;
+                            // Look for volatile calls before `NOW()` is rewritten to a literal
+                            // (ledger #4418, `src/repeatable.rs`). A `NOW()` pinned by a temporal
+                            // corridor is not volatile: the cache key holds its instant.
+                            let not_repeatable =
+                                crate::repeatable::why_not_cacheable(&parsed, clock.pinned);
+                            // Detected on the original query, then rewritten. Only a live clock
+                            // keeps the answer out of the cache (ledger #4286).
+                            let reads_a_live_clock =
+                                crate::now::pin_query(&mut parsed, clock.time) && !clock.pinned;
+                            // ★ A constant `GRAPH <iri>` outside the set is refused, not answered
+                            // empty (ledger #388). `confine` already keeps it unreachable; this is
+                            // about telling a caller who mistyped an IRI or left a graph out of
+                            // `graph=`, who otherwise gets silence that looks like an empty graph.
+                            if let Some(target) = &confined {
+                                let outside = crate::scope::graphs_outside(&parsed, target);
+                                if !outside.is_empty() {
+                                    return Err(outside_refusal(&outside, target, this.form));
+                                }
+                            }
+                            // Read only by the refusal of a binding, so only measured when there
+                            // is one (ledger #149).
+                            let hidden = if bound.is_empty() {
+                                Default::default()
+                            } else {
+                                crate::sparql::only_inside_exists_or_minus(&parsed)
+                            };
+                            let mut prepared = crate::service::evaluator()
+                                .with_cancellation_token(deadline.token())
+                                .for_query(parsed);
+                            if let Some(target) = &confined {
+                                // ⚠ `FROM` / `FROM NAMED` is a SECOND way to name a dataset. It could
+                                // not widen the scope — `confine` overwrites the specification the
+                                // parser built from it — but answering `FROM <other>` with this
+                                // graph's rows would label one tenant's data with another's graph
+                                // name, so it is refused rather than silently overridden.
+                                if crate::scope::names_its_own_dataset(&prepared) {
+                                    let from: String = target
+                                        .iter()
+                                        .map(|g| format!("FROM <{}> ", g.as_str()))
+                                        .collect();
+                                    let named: Vec<String> = target
+                                        .iter()
+                                        .map(|g| format!("FROM NAMED <{}>", g.as_str()))
+                                        .collect();
+                                    return Err(Error::InvalidArgument {
+                                        name: "query".to_string(),
+                                        detail: format!(
                                     "this query carries its own `FROM` / `FROM NAMED` clauses, \
                                      and `urn:iki:store:graph-{}` already fixes the dataset: \
                                      `graph=` IS the dataset, exactly `{from}{}`. The clauses are \
@@ -737,52 +734,51 @@ impl Endpoint for QueryEndpoint {
                                     this.form,
                                     named.join(" "),
                                 ),
-                                });
+                                    });
+                                }
+                                crate::scope::confine(&mut prepared, target);
                             }
-                            crate::scope::confine(&mut prepared, target);
-                        }
-                        for (name, term) in bound.iter().cloned() {
-                            // `Variable::new` cannot fail here: `parse_bindings` already held the
-                            // name to the same character set, and named the offending key when it
-                            // did — which the evaluator's own error does not.
-                            let variable =
-                                Variable::new(&name).map_err(|e| Error::InvalidArgument {
-                                    name: "bindings".to_string(),
-                                    detail: format!("`{name}` is not a variable name: {e}"),
-                                })?;
-                            prepared = prepared.substitute_variable(variable, term);
-                        }
-                        let results = prepared
-                            .on_store(this.store.dataset())
-                            .execute()
-                            .map_err(|e| this.query_error(e, &bound, &hidden))?;
+                            for (name, term) in bound.iter().cloned() {
+                                // `Variable::new` cannot fail here: `parse_bindings` already held the
+                                // name to the same character set, and named the offending key when it
+                                // did — which the evaluator's own error does not.
+                                let variable =
+                                    Variable::new(&name).map_err(|e| Error::InvalidArgument {
+                                        name: "bindings".to_string(),
+                                        detail: format!("`{name}` is not a variable name: {e}"),
+                                    })?;
+                                prepared = prepared.substitute_variable(variable, term);
+                            }
+                            let results = prepared
+                                .on_store(this.store.dataset())
+                                .execute()
+                                .map_err(|e| this.query_error(e, &bound, &hidden))?;
 
-                        // ★ Refuse a query of the wrong shape rather than serving it here. The
-                        // IRI is a promise about what comes back — it is what fixes this
-                        // action's declared `outputs` — and answering a CONSTRUCT under
-                        // `urn:iki:store:select` would make that promise true only by accident.
-                        let is_graph = matches!(results, QueryResults::Graph(_));
-                        if is_graph != this.graph_shaped {
-                            return Err(Error::InvalidArgument {
-                                name: "query".to_string(),
-                                detail: format!(
+                            // ★ Refuse a query of the wrong shape rather than serving it here. The
+                            // IRI is a promise about what comes back — it is what fixes this
+                            // action's declared `outputs` — and answering a CONSTRUCT under
+                            // `urn:iki:store:select` would make that promise true only by accident.
+                            let is_graph = matches!(results, QueryResults::Graph(_));
+                            if is_graph != this.graph_shaped {
+                                return Err(Error::InvalidArgument {
+                                    name: "query".to_string(),
+                                    detail: format!(
                                     "this is `{}`, which answers with {}; that query answers with \
                                  {}. Resolve the IRI for its form instead",
                                     this.iri(),
                                     shape(this.graph_shaped),
                                     shape(is_graph)
                                 ),
-                            });
-                        }
+                                });
+                            }
 
-                        let (media, bytes) = if this.graph_shaped {
-                            serialize_graph(results, as_type, deadline, answer)
-                        } else {
-                            serialize_solutions(results, as_type, deadline, answer)
-                        }?;
-                        Ok((media, bytes, reads_a_live_clock, not_repeatable))
-                    },
-                )?;
+                            let (media, bytes) = if this.graph_shaped {
+                                serialize_graph(results, as_type, deadline, answer)
+                            } else {
+                                serialize_solutions(results, as_type, deadline, answer)
+                            }?;
+                            Ok((media, bytes, reads_a_live_clock, not_repeatable))
+                        })?;
                 let rep = Representation::new(
                     ReprType::new(&media).with_param("charset", "utf-8"),
                     bytes,
@@ -1165,7 +1161,7 @@ impl Endpoint for InfoEndpoint {
                 // counts again. Check between quads so an expired scan stops promptly.
                 let quads = self
                     .store
-                    .evaluate("", false, inv.capability, requested, move |deadline| {
+                    .evaluate(inv, "", false, requested, move |deadline| {
                         let mut quads: u64 = 0;
                         for quad in store.snapshot_iter() {
                             deadline.check()?;
@@ -1492,30 +1488,24 @@ impl Endpoint for GraphInfoEndpoint {
                 let counted = target.clone();
                 let (exists, quads) = self
                     .store
-                    .evaluate(
-                        target.as_str(),
-                        false,
-                        inv.capability,
-                        requested,
-                        move |deadline| {
-                            let dataset = store.dataset();
-                            let exists = dataset
-                                .contains_named_graph(counted.as_ref())
-                                .map_err(|e| Error::Endpoint(format!("store: {e}")))?;
-                            let mut quads: u64 = 0;
-                            for quad in dataset.quads_for_pattern(
-                                None,
-                                None,
-                                None,
-                                Some(counted.as_ref().into()),
-                            ) {
-                                deadline.check()?;
-                                quad.map_err(|e| Error::Endpoint(format!("store: {e}")))?;
-                                quads += 1;
-                            }
-                            Ok((exists, quads))
-                        },
-                    )
+                    .evaluate(inv, target.as_str(), false, requested, move |deadline| {
+                        let dataset = store.dataset();
+                        let exists = dataset
+                            .contains_named_graph(counted.as_ref())
+                            .map_err(|e| Error::Endpoint(format!("store: {e}")))?;
+                        let mut quads: u64 = 0;
+                        for quad in dataset.quads_for_pattern(
+                            None,
+                            None,
+                            None,
+                            Some(counted.as_ref().into()),
+                        ) {
+                            deadline.check()?;
+                            quad.map_err(|e| Error::Endpoint(format!("store: {e}")))?;
+                            quads += 1;
+                        }
+                        Ok((exists, quads))
+                    })
                     .map_err(|e| {
                         scan_timeout(e, &format!("counting graph <{}>", target.as_str()), budget)
                     })?;
@@ -1668,7 +1658,7 @@ impl Endpoint for DumpEndpoint {
                 let store = Arc::clone(&self.store);
                 let bytes = self
                     .store
-                    .evaluate("", false, inv.capability, requested, move |deadline| {
+                    .evaluate(inv, "", false, requested, move |deadline| {
                         dump_quads(&store, deadline, answer, dump_too_large)
                     })
                     .map_err(|e| scan_timeout(e, "this dump", budget))?;
@@ -1704,7 +1694,7 @@ impl Endpoint for DumpEndpoint {
         if matches!(self.store.backing(), Backing::Memory) {
             let bytes = self
                 .store
-                .evaluate("", false, inv.capability, requested, move |deadline| {
+                .evaluate(inv, "", false, requested, move |deadline| {
                     dump_quads(&store, deadline, answer, |unit, _, bound| {
                         streamed_dump_too_large(unit, bound)
                     })
@@ -1719,9 +1709,13 @@ impl Endpoint for DumpEndpoint {
         // the version promised by the answer. No quad is read until the body is polled.
         let quads = self
             .store
-            .evaluate("", false, inv.capability, requested, move |_| {
-                Ok(store.snapshot_iter())
-            })
+            .evaluate(
+                inv,
+                "",
+                false,
+                requested,
+                move |_| Ok(store.snapshot_iter()),
+            )
             .map_err(|e| scan_timeout(e, "this dump", budget))?;
         Ok(Representation::from_body(
             ReprType::new(DUMP_MEDIA).with_param("charset", "utf-8"),
@@ -1986,7 +1980,7 @@ impl Endpoint for UpdateEndpoint {
                 let now = inv.now();
                 let requested = crate::budget::inline_bound(inv, "budget")?;
                 self.store
-                    .evaluate(update, true, inv.capability, requested, move |deadline| {
+                    .evaluate(inv, update, true, requested, move |deadline| {
                         // ★ A graph-management operation is an existence oracle for a
                         // caller who may not read (ledger #761): silenced. `src/confine.rs`.
                         let unreadable = if may_read {
@@ -2162,21 +2156,21 @@ impl Endpoint for GraphUpdateEndpoint {
                 // other, refused-or-not would say how large `G` is. `confine::scoped_update`.
                 let max_copy = may_read.then(|| self.store.max_scoped_copy_quads());
                 let requested = crate::budget::inline_bound(inv, "budget")?;
-                let applied =
-                    self.store
-                        .evaluate(update, true, inv.capability, requested, move |deadline| {
-                            let target = scope;
-                            // ★ `DROP`/`CLEAR`/`CREATE GRAPH <G>` would tell a write-only caller
-                            // whether `G` exists (ledger #761): silenced. `src/confine.rs`.
-                            let unreadable = if may_read {
-                                crate::confine::Unreadable::None
-                            } else {
-                                crate::confine::Unreadable::Graph(&target)
-                            };
-                            let parsed = crate::confine::parse(&text, deadline, unreadable, now)?;
-                            if crate::confine::reads_the_dataset(&parsed.prepared) && !may_read {
-                                return Err(Error::Denied(
-                                    format!(
+                let applied = self
+                    .store
+                    .evaluate(inv, update, true, requested, move |deadline| {
+                        let target = scope;
+                        // ★ `DROP`/`CLEAR`/`CREATE GRAPH <G>` would tell a write-only caller
+                        // whether `G` exists (ledger #761): silenced. `src/confine.rs`.
+                        let unreadable = if may_read {
+                            crate::confine::Unreadable::None
+                        } else {
+                            crate::confine::Unreadable::Graph(&target)
+                        };
+                        let parsed = crate::confine::parse(&text, deadline, unreadable, now)?;
+                        if crate::confine::reads_the_dataset(&parsed.prepared) && !may_read {
+                            return Err(Error::Denied(
+                                format!(
                                 "this update has a `WHERE` clause, which reads graph <{}>, and \
                              reading it needs the grant `{}` (or `{CAP_READ}`), which this \
                              capability does not hold. Nothing was evaluated. A write grant \
@@ -2185,39 +2179,39 @@ impl Endpoint for GraphUpdateEndpoint {
                                 target.as_str(),
                                 cap_read_graph(target.as_str()),
                             )
-                                    .into(),
-                                ));
-                            }
-                            // ★ A constant graph other than `G` in `WITH`, `USING`, `USING NAMED`
-                            // or a `GRAPH` block of the `WHERE` is refused by name, not applied as
-                            // `+0 -0` (ledger #1606): the private copy holds `G` alone, so it would
-                            // match nothing. On the text, after the read-grant check, so a
-                            // write-only caller is refused on the grant as before.
-                            crate::confine::reads_outside(&parsed.reads, &target)?;
-                            // ★ …and so is a `WHERE` that reads the default graph, which the
-                            // private copy leaves empty, and a `DELETE` naming another graph or the
-                            // default graph, which removes nothing there (ledger #1612). On the
-                            // text too.
-                            crate::confine::reads_default_outside(parsed.reads_default, &target)?;
-                            crate::confine::deletes_outside(&parsed.deletes, &target)?;
-                            let _writes = store.write_lock_for(deadline);
-                            let applied = crate::confine::scoped_update(
-                                store.dataset(),
-                                &target,
-                                parsed.prepared,
-                                &parsed.footprint,
-                                max_copy,
-                                deadline,
-                            )?;
-                            // ★ The text index learns the difference this door just
-                            // committed, under the same write lock (ledger #4128).
-                            store.text_apply(
-                                target.as_str(),
-                                &applied.removed_quads,
-                                &applied.added_quads,
-                            );
-                            Ok(applied)
-                        });
+                                .into(),
+                            ));
+                        }
+                        // ★ A constant graph other than `G` in `WITH`, `USING`, `USING NAMED`
+                        // or a `GRAPH` block of the `WHERE` is refused by name, not applied as
+                        // `+0 -0` (ledger #1606): the private copy holds `G` alone, so it would
+                        // match nothing. On the text, after the read-grant check, so a
+                        // write-only caller is refused on the grant as before.
+                        crate::confine::reads_outside(&parsed.reads, &target)?;
+                        // ★ …and so is a `WHERE` that reads the default graph, which the
+                        // private copy leaves empty, and a `DELETE` naming another graph or the
+                        // default graph, which removes nothing there (ledger #1612). On the
+                        // text too.
+                        crate::confine::reads_default_outside(parsed.reads_default, &target)?;
+                        crate::confine::deletes_outside(&parsed.deletes, &target)?;
+                        let _writes = store.write_lock_for(deadline);
+                        let applied = crate::confine::scoped_update(
+                            store.dataset(),
+                            &target,
+                            parsed.prepared,
+                            &parsed.footprint,
+                            max_copy,
+                            deadline,
+                        )?;
+                        // ★ The text index learns the difference this door just
+                        // committed, under the same write lock (ledger #4128).
+                        store.text_apply(
+                            target.as_str(),
+                            &applied.removed_quads,
+                            &applied.added_quads,
+                        );
+                        Ok(applied)
+                    });
                 // ★ After the commit, and on failure too, as the kernel cuts a write that ran
                 // and failed (ledger #1105). The request before the write cleared the same
                 // depth, grant and name, so this reaches the same resource.

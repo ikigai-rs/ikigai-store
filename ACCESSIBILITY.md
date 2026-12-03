@@ -29,7 +29,13 @@ conformance claim. Adapted from the
   other errors in `src/endpoints.rs`, `src/budget.rs`, `src/limits.rs`, `src/confine.rs`,
   `src/scope.rs`, `src/service.rs` and `src/depth.rs`, which a host, or a crate that uses this
   one's limits and budget, shows to whoever made the request.
-- **Two trace notes** (`src/endpoints.rs`):
+- **Three trace notes** (`src/endpoints.rs`, `src/budget.rs`):
+  - `WAIT_NOTE`: every evaluation that went through admission adds `wait` to its door's trace
+    event, a whole number of milliseconds (rounded up) the evaluation waited for a read slot
+    or for the store's writer before its own work began: `0` when it did not wait. A number,
+    not a sentence; the module docs of `src/budget.rs` say what it counts. `src/store.rs`
+    (`wait_note`) and `tests/evaluation_wait.rs` check the value; nothing checks how a host
+    shows it.
   - `NOW_NOTE`: a query door answering uncached because the query calls `NOW()` on a live
     clock adds `uncached-now` to its trace event, a sentence saying the query calls `NOW()` on
     a live clock and so its answer is never cached. A `NOW()` pinned by a temporal corridor is
@@ -135,3 +141,4 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-11-12 | Recorded Pass, Fail and Blocked results with commands, versions and scope; retained unrun assistive-technology checks and historical findings explicitly. |
 | 2026-11-27 | A read, dump, count or running update past its time budget is now `OverBudget` with the same sentence; an update that only waited for the writer is `Timeout`, with a new sentence that says it waited and to send it again once the writes ahead of it have finished. |
 | 2026-11-27 | The `uncached-now` note now says the query calls `NOW()` on a live clock; a `NOW()` pinned by a temporal corridor is cached and carries no note, and a `NOW()` on the kernel's clock also carries `uncached-not-repeatable`. |
+| 2026-12-03 | Added the `wait` trace note: how many milliseconds an evaluation waited before its own work began. |
