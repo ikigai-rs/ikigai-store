@@ -99,6 +99,27 @@
 //! until 0.2.18 got the stack bound and nothing about time. Layer 1 is [`check_query`], which
 //! the consumer calls itself.
 //!
+//! # The wait an evaluation notes (ledger #4728)
+//!
+//! Every evaluation that goes through admission notes how long it waited before its own work
+//! began, as the trace note [`WAIT_NOTE`] (`wait=<ms>`) on the invocation that asked for it,
+//! answered or refused. It is the measurement ikigai-log's access wait reads (design:
+//! ikigai-log `docs/design/access-wait.md`, ledger #4721). In whole milliseconds:
+//!
+//! - **A read** waits from when its door asked to when it took a slot: **0** if it got one on
+//!   its first look, otherwise rounded **up**, so any wait at all notes at least 1. One refused
+//!   for want of a slot waited its whole budget; one refused at once at the cap waited 0.
+//! - **An update** waits until it takes the store's write lock (`WriteLock::lock_for`),
+//!   measured on the writer thread and carried back with the job, rounded up: an update that
+//!   queued behind nothing notes the few microseconds it took to reach the lock as 1. One
+//!   refused while still queued ([`Error::Timeout`]) waited its whole budget.
+//!
+//! Its own evaluation is never counted: a read that waited 200 ms and then evaluated for a
+//! second notes `wait=200`. A request refused before admission (a malformed `budget=`) notes
+//! nothing, and neither does an evaluation on wasm, which has no admission. `trace_note` is a
+//! no-op off the trace path, so an untraced request records nothing and costs nothing more.
+//! [`EvaluationBudget::run`] has no invocation and notes nothing; it is unchanged.
+//!
 //! # Who sets the budget
 //!
 //! **The host, and a caller can only tighten it.** A store has a [`TimeBudget`] (set with
@@ -191,6 +212,17 @@ use std::io::Write;
 /// base unless the host grants more: a host running such a job grants it
 /// [`cap_budget`] (or runs it as root, which gets the [`DEFAULT_CEILING`]).
 pub const DEFAULT_BUDGET: Duration = Duration::from_secs(5);
+
+/// The trace note naming how long an evaluation waited before its own work began, in whole
+/// milliseconds rounded up (ledger #4728): `wait=<ms>` on the invocation that asked for it.
+/// See the module docs, "The wait an evaluation notes".
+pub const WAIT_NOTE: &str = "wait";
+
+/// `waited` in whole milliseconds, rounded UP, as [`WAIT_NOTE`] carries it: any wait at all
+/// notes at least 1, so only an evaluation that did not wait notes 0.
+pub(crate) fn whole_ms_up(waited: Duration) -> u128 {
+    waited.as_nanos().div_ceil(1_000_000)
+}
 
 /// The most any caller may get, and what root gets, unless the host says otherwise:
 /// **120 seconds** — about five times gonk's whole-dataset backup on RocksDB today.
@@ -928,6 +960,8 @@ impl EvaluationBudget {
             writing: Arc::default(),
             argument: self.argument.clone(),
             work: self.work.clone(),
+            started: std::time::Instant::now(),
+            locked: Arc::default(),
         };
         on_its_own_thread(
             text,
@@ -938,6 +972,7 @@ impl EvaluationBudget {
             deadline,
             move |deadline| work(&deadline.token),
         )
+        .0
     }
 }
 
@@ -970,6 +1005,11 @@ pub(crate) struct Deadline {
     /// through an [`EvaluationBudget`].
     argument: Option<Arc<str>>,
     work: Option<Arc<WorkDescription>>,
+    /// When the caller asked: the start of the wait this evaluation notes (ledger #4728).
+    started: std::time::Instant,
+    /// How long an update waited for [`WriteLock::lock_for`], measured on the writer thread
+    /// when it took the lock, and carried back with the job to the caller that notes it.
+    locked: Arc<std::sync::OnceLock<Duration>>,
 }
 
 impl Deadline {
@@ -984,6 +1024,8 @@ impl Deadline {
             writing: Arc::default(),
             argument: Some(DOOR_ARGUMENT.into()),
             work: None,
+            started: std::time::Instant::now(),
+            locked: Arc::default(),
         }
     }
 
@@ -1071,6 +1113,9 @@ impl WriteLock {
     /// update's caller has given up on it.
     pub(crate) fn lock_for(&self, deadline: &Deadline) -> WriteGuard<'_> {
         let guard = self.take(Some(Arc::clone(&deadline.state)));
+        // The update's wait ends here, on the writer thread (ledger #4728). Only the first
+        // take counts, should an update ever lock twice.
+        let _ = deadline.locked.set(deadline.started.elapsed());
         // From here what runs is the update's own evaluation (ledger #4504).
         deadline
             .writing
@@ -1217,6 +1262,10 @@ fn timeout(
 /// before starting anything. See [`Evaluations`] and the module docs.
 ///
 /// A timeout's advice names the doors' `budget=`; [`EvaluationBudget::run`] names its own.
+///
+/// Handed back with the result, `Ok` or `Err`: how long the evaluation waited before its own
+/// work began ([`Waited`]), `None` when it never reached admission (on wasm, where there is
+/// none). See the module docs, "The wait an evaluation notes".
 pub(crate) fn run<T, F>(
     text: &str,
     write: bool,
@@ -1225,7 +1274,7 @@ pub(crate) fn run<T, F>(
     admission: Admission,
     writer: Option<&Writer>,
     work: F,
-) -> Result<T>
+) -> (Result<T>, Option<Duration>)
 where
     T: Send + 'static,
     F: FnOnce(&Deadline) -> Result<T> + Send + 'static,
@@ -1238,6 +1287,8 @@ where
         writing: Arc::default(),
         argument: Some(DOOR_ARGUMENT.into()),
         work: None,
+        started: std::time::Instant::now(),
+        locked: Arc::default(),
     };
     let Admission { limits, caller } = admission;
     on_its_own_thread(text, evaluations, limits, caller, writer, deadline, work)
@@ -1484,12 +1535,13 @@ fn on_its_own_thread<T, F>(
     writer: Option<&Writer>,
     deadline: Deadline,
     work: F,
-) -> Result<T>
+) -> (Result<T>, Option<Duration>)
 where
     F: FnOnce(&Deadline) -> Result<T>,
 {
     let _ = (text, evaluations, limits, caller, writer);
-    work(&deadline)
+    // No admission on wasm, so no wait to note.
+    (work(&deadline), None)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1499,27 +1551,121 @@ fn on_its_own_thread<T, F>(
     limits: Limits,
     caller: Caller,
     writer: Option<&Writer>,
-    deadline: Deadline,
+    mut deadline: Deadline,
     work: F,
-) -> Result<T>
+) -> (Result<T>, Option<Duration>)
 where
     T: Send + 'static,
     F: FnOnce(&Deadline) -> Result<T> + Send + 'static,
 {
-    use std::sync::mpsc::RecvTimeoutError;
-
-    let (budget, write) = (deadline.budget, deadline.write);
-    let started = std::time::Instant::now();
+    let budget = deadline.budget;
+    deadline.started = std::time::Instant::now();
+    let started = deadline.started;
     // ★ A read reserves its slot BEFORE it starts (ledger #1427); see `Evaluations`. An update
     // takes no read slot; it is refused here while the cap is filled by overdue work, and takes
     // its place among the running updates when its job starts (`Evaluations::start_write`).
-    let slot = if writer.is_none() {
-        evaluations.reserve(&limits, &caller, budget, deadline.work.as_deref())?;
-        true
-    } else {
-        evaluations.refuse_at_the_cap(&limits, &caller, deadline.work.as_deref())?;
-        false
+    if writer.is_none() {
+        let waited = match evaluations.reserve(&limits, &caller, budget, deadline.work.as_deref()) {
+            Ok(false) => Duration::ZERO,
+            Ok(true) => started.elapsed(),
+            Err((refusal, waited)) => return (Err(refusal), Some(waited)),
+        };
+        let result = admitted(
+            text,
+            evaluations,
+            limits,
+            caller,
+            writer,
+            deadline,
+            work,
+            true,
+        );
+        return (result, Some(waited));
+    }
+    if let Err(refusal) = evaluations.refuse_at_the_cap(&limits, &caller, deadline.work.as_deref())
+    {
+        return (Err(refusal), Some(Duration::ZERO));
+    }
+    let locked = Arc::clone(&deadline.locked);
+    let began: Arc<std::sync::OnceLock<Duration>> = Arc::default();
+    let result = admitted(
+        text,
+        evaluations,
+        limits,
+        caller,
+        writer,
+        deadline,
+        BeganAt {
+            began: Arc::clone(&began),
+            work,
+        },
+        false,
+    );
+    // ★ An update's wait runs until it took the write lock (ledger #4728). One refused while
+    // still queued waited its whole budget; one that never took the lock (its work did not ask
+    // for it) waited until its job began; one refused on the writer thread before its job
+    // began, until the caller heard.
+    let waited = match &result {
+        Err(Error::Timeout(_)) => budget,
+        _ => locked
+            .get()
+            .or(began.get())
+            .copied()
+            .unwrap_or_else(|| started.elapsed()),
     };
+    (result, Some(waited))
+}
+
+/// An update's work, which notes when its job began on the writer thread: its wait when its
+/// work never takes the write lock.
+#[cfg(not(target_family = "wasm"))]
+struct BeganAt<F> {
+    began: Arc<std::sync::OnceLock<Duration>>,
+    work: F,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T, F: FnOnce(&Deadline) -> Result<T>> Work<T> for BeganAt<F> {
+    fn call(self, deadline: &Deadline) -> Result<T> {
+        let _ = self.began.set(deadline.started.elapsed());
+        (self.work)(deadline)
+    }
+}
+
+/// What [`admitted`] runs: a read's work as given, or an update's wrapped in [`BeganAt`].
+#[cfg(not(target_family = "wasm"))]
+trait Work<T> {
+    fn call(self, deadline: &Deadline) -> Result<T>;
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T, F: FnOnce(&Deadline) -> Result<T>> Work<T> for F {
+    fn call(self, deadline: &Deadline) -> Result<T> {
+        self(deadline)
+    }
+}
+
+/// The rest of [`on_its_own_thread`], once admitted: a read holding its slot (`slot`), or an
+/// update not refused at the cap.
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
+fn admitted<T, W>(
+    text: &str,
+    evaluations: &Arc<Evaluations>,
+    limits: Limits,
+    caller: Caller,
+    writer: Option<&Writer>,
+    deadline: Deadline,
+    work: W,
+    slot: bool,
+) -> Result<T>
+where
+    T: Send + 'static,
+    W: Work<T> + Send + 'static,
+{
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let (budget, write, started) = (deadline.budget, deadline.write, deadline.started);
     // What is left of the caller's budget after waiting for a slot: the wait counts, as an
     // update's wait in the writer's queue counts.
     let remaining = budget.saturating_sub(started.elapsed());
@@ -1574,7 +1720,8 @@ where
                 hold.ran = true;
             }
         }
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&deadline)));
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.call(&deadline)));
         {
             let mut state = lock(&deadline.state);
             if *state != State::Abandoned {
@@ -1815,7 +1962,7 @@ impl Evaluations {
 
     /// How many reads hold a slot right now. For tests.
     #[cfg(test)]
-    fn running(&self) -> usize {
+    pub(crate) fn running(&self) -> usize {
         self.counts().running
     }
 
@@ -1864,6 +2011,11 @@ impl Evaluations {
     /// Take a slot for `caller`'s read, waiting at most `budget` for one. Refused at once while
     /// what it may use is filled by overdue evaluations, and when no slot came free within the
     /// budget.
+    ///
+    /// `Ok(true)` when it BLOCKED, `Ok(false)` when it took a slot on its first look (ledger
+    /// #4728). A refusal comes with the wait it cost: the whole budget when no slot came free
+    /// in it, nothing when refused at once at the cap, and what it had waited when the cap
+    /// filled with overdue work while it waited.
     #[cfg(not(target_family = "wasm"))]
     fn reserve(
         &self,
@@ -1871,22 +2023,30 @@ impl Evaluations {
         caller: &Caller,
         budget: Duration,
         work: Option<&WorkDescription>,
-    ) -> Result<()> {
-        let until = std::time::Instant::now() + budget;
+    ) -> std::result::Result<bool, (Error, Duration)> {
+        let asked = std::time::Instant::now();
+        let until = asked + budget;
         let mut counts = self.counts();
+        let mut blocked = false;
         loop {
             if let Some(full) = counts.overdue_full(limits, caller) {
-                return Err(at_the_cap(&counts, full, limits, caller, work));
+                let waited = if blocked {
+                    asked.elapsed()
+                } else {
+                    Duration::ZERO
+                };
+                return Err((at_the_cap(&counts, full, limits, caller, work), waited));
             }
             let Some(full) = counts.running_full(limits, caller) else {
                 counts.running += 1;
                 counts.adjust(caller, |t| t.running += 1);
-                return Ok(());
+                return Ok(blocked);
             };
             let now = std::time::Instant::now();
             if now >= until {
-                return Err(no_slot(&counts, full, limits, caller, budget, work));
+                return Err((no_slot(&counts, full, limits, caller, budget, work), budget));
             }
+            blocked = true;
             counts = self
                 .changed
                 .wait_timeout(counts, until - now)
@@ -2967,6 +3127,124 @@ pub(crate) mod tests {
 
     fn counter() -> Arc<Evaluations> {
         Arc::default()
+    }
+
+    /// [`super::run`] without the wait it hands back, for the tests about everything else.
+    fn run<T, F>(
+        text: &str,
+        write: bool,
+        budget: Duration,
+        evaluations: &Arc<Evaluations>,
+        admission: Admission,
+        writer: Option<&Writer>,
+        work: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Deadline) -> Result<T> + Send + 'static,
+    {
+        super::run(text, write, budget, evaluations, admission, writer, work).0
+    }
+
+    #[test]
+    fn a_wait_is_noted_in_whole_milliseconds_rounded_up() {
+        assert_eq!(whole_ms_up(Duration::ZERO), 0);
+        assert_eq!(whole_ms_up(Duration::from_nanos(1)), 1);
+        assert_eq!(whole_ms_up(Duration::from_micros(1_000)), 1);
+        assert_eq!(whole_ms_up(Duration::from_micros(1_001)), 2);
+        assert_eq!(whole_ms_up(Duration::from_millis(120)), 120);
+    }
+
+    /// Ledger #4728: the wait handed back with a refusal. A read past its budget that took its
+    /// slot on its first look waited 0 (its own evaluation is not a wait), and so did one
+    /// refused at once at the cap; one refused for want of a slot waited its budget.
+    #[test]
+    fn a_refusal_hands_back_what_it_waited() {
+        let evaluations = counter();
+        let admission = || Admission {
+            limits: Limits::only_the_cap(1),
+            caller: Caller::Unnamed,
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (err, waited) = super::run(
+            "q",
+            false,
+            Duration::from_millis(50),
+            &evaluations,
+            admission(),
+            None,
+            move |_| {
+                let _ = held.recv();
+                Ok(())
+            },
+        );
+        assert!(matches!(err, Err(Error::OverBudget { .. })), "{err:?}");
+        assert_eq!(waited, Some(Duration::ZERO));
+        let (refused, waited) = super::run(
+            "q",
+            false,
+            Duration::from_secs(5),
+            &evaluations,
+            admission(),
+            None,
+            |_| Ok(()),
+        );
+        assert!(matches!(refused, Err(Error::Unavailable(_))), "{refused:?}");
+        assert_eq!(waited, Some(Duration::ZERO), "refused at once at the cap");
+        release.send(()).unwrap();
+        let wait = Instant::now();
+        while evaluations.overdue() != 0 {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // A slot held inside its budget: the next read waits for it, and is refused when none
+        // comes free within its 60 ms.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let evaluations = Arc::clone(&evaluations);
+            std::thread::spawn(move || {
+                run(
+                    "q",
+                    false,
+                    Duration::from_secs(30),
+                    &evaluations,
+                    Admission {
+                        limits: Limits::only_the_cap(1),
+                        caller: Caller::Unnamed,
+                    },
+                    None,
+                    move |_| {
+                        let _ = held.recv();
+                        Ok(())
+                    },
+                )
+            })
+        };
+        while evaluations.running() != 1 {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (refused, waited) = super::run(
+            "q",
+            false,
+            Duration::from_millis(60),
+            &evaluations,
+            Admission {
+                limits: Limits::only_the_cap(1),
+                caller: Caller::Unnamed,
+            },
+            None,
+            |_| Ok(()),
+        );
+        assert!(matches!(refused, Err(Error::Unavailable(_))), "{refused:?}");
+        assert_eq!(
+            waited,
+            Some(Duration::from_millis(60)),
+            "no slot: its budget"
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap().unwrap();
     }
 
     #[test]

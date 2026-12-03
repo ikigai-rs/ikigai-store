@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use ikigai_core::{Capability, Error, Result};
+use ikigai_core::{Capability, Error, Invocation, Result};
 use oxigraph::model::{
     GraphNameRef, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, QuadRef, TermRef,
 };
@@ -876,14 +876,18 @@ impl DurableStore {
         self.evaluations.overdue()
     }
 
-    /// Run one evaluation of `text` (an update when `write`) for a caller holding
-    /// `capability`, within the budget that capability gets — or the request's own `budget=`
-    /// milliseconds (`requested`) when that is smaller. See [`crate::budget::run`].
+    /// Run one evaluation of `text` (an update when `write`) for the caller of `inv`, within
+    /// the budget its capability gets — or the request's own `budget=` milliseconds
+    /// (`requested`) when that is smaller. See [`crate::budget::run`].
+    ///
+    /// Notes on `inv` how long the evaluation waited before its own work began, as
+    /// [`WAIT_NOTE`](crate::budget::WAIT_NOTE) in whole milliseconds rounded up, whenever it
+    /// went through admission, answered or refused (ledger #4728). A no-op off the trace path.
     pub(crate) fn evaluate<T, F>(
         &self,
+        inv: &Invocation<'_>,
         text: &str,
         write: bool,
-        capability: &Capability,
         requested: Option<&str>,
         work: F,
     ) -> Result<T>
@@ -891,8 +895,37 @@ impl DurableStore {
         T: Send + 'static,
         F: FnOnce(&Deadline) -> Result<T> + Send + 'static,
     {
-        let budget =
-            crate::budget::effective_budget(requested, self.budget.for_capability(capability))?;
+        let (result, waited) = self.admit(text, write, inv.capability, requested, work);
+        if let Some(waited) = waited {
+            inv.trace_note(
+                crate::budget::WAIT_NOTE,
+                crate::budget::whole_ms_up(waited).to_string(),
+            );
+        }
+        result
+    }
+
+    /// [`evaluate`](Self::evaluate) for a caller holding `capability`, handing back the wait
+    /// instead of noting it: `None` when the evaluation never reached admission.
+    pub(crate) fn admit<T, F>(
+        &self,
+        text: &str,
+        write: bool,
+        capability: &Capability,
+        requested: Option<&str>,
+        work: F,
+    ) -> (Result<T>, Option<std::time::Duration>)
+    where
+        T: Send + 'static,
+        F: FnOnce(&Deadline) -> Result<T> + Send + 'static,
+    {
+        let budget = match crate::budget::effective_budget(
+            requested,
+            self.budget.for_capability(capability),
+        ) {
+            Ok(budget) => budget,
+            Err(refusal) => return (Err(refusal), None),
+        };
         crate::budget::run(
             text,
             write,
@@ -2084,9 +2117,10 @@ mod tests {
         let writer = store.shared_writer().unwrap();
         let door = || {
             store
-                .evaluate("INSERT DATA {}", true, &Capability::root(), None, |_| {
+                .admit("INSERT DATA {}", true, &Capability::root(), None, |_| {
                     Ok(std::thread::current().id())
                 })
+                .0
                 .unwrap()
         };
         let from_a_fresh_thread = |n: usize| {
@@ -2165,26 +2199,29 @@ mod tests {
         let (store, _handle) = DurableStore::in_memory_shared().unwrap();
         let writer = store.shared_writer().unwrap();
         store
-            .evaluate(
+            .admit(
                 "INSERT DATA {}",
                 true,
                 &Capability::root(),
                 None,
                 |_| Ok(()),
             )
+            .0
             .unwrap();
         let (done, outcome) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (inner, door) = (writer.clone(), store.clone());
             let refused = writer.write(move |_| {
                 let nested = inner.write(|_| Ok::<_, StorageError>(()));
-                let through_a_door = door.evaluate(
-                    "INSERT DATA {}",
-                    true,
-                    &Capability::root(),
-                    None,
-                    |_| Ok(()),
-                );
+                let through_a_door = door
+                    .admit(
+                        "INSERT DATA {}",
+                        true,
+                        &Capability::root(),
+                        None,
+                        |_| Ok(()),
+                    )
+                    .0;
                 Ok::<_, StorageError>((
                     nested.err().map(|e| e.to_string()),
                     through_a_door.is_err(),
@@ -2399,5 +2436,173 @@ mod tests {
              /tmp/x/LOCK: No locks available"
         ));
         assert!(!is_lock_error("IO error: No space left on device"));
+    }
+
+    /// ★ Ledger #4728: the `wait` an evaluation notes on its invocation, through a kernel and
+    /// a tracer of the test's own. The store's cap is 1, so a second read queues behind a
+    /// first; root is the host, so no share or reserve is in the way.
+    mod wait_note {
+        use super::*;
+        use crate::budget::WAIT_NOTE;
+        use futures::executor::block_on;
+        use ikigai_core::{
+            EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType, Representation, Request,
+            TraceEvent, Tracer, Verb,
+        };
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        struct Collect(Mutex<Vec<TraceEvent>>);
+
+        impl Tracer for Collect {
+            fn record(&self, event: TraceEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        fn store() -> DurableStore {
+            DurableStore::in_memory()
+                .unwrap()
+                .with_time_budget(TimeBudget::default().with_max_overdue(1))
+        }
+
+        /// Evaluate once through a door that runs `work` for `busy` (an update when `write`,
+        /// taking the write lock as the update doors do), traced or not. The result, and the
+        /// `wait` notes the door's event carries.
+        fn through_a_door(
+            store: &DurableStore,
+            write: bool,
+            requested: Option<&'static str>,
+            busy: Duration,
+            traced: bool,
+        ) -> (Result<Representation>, Vec<String>) {
+            let door = store.clone();
+            let endpoint = FnEndpoint::new("evaluate", move |inv| {
+                let writes = Arc::clone(&door.writes);
+                door.evaluate(inv, "", write, requested, move |deadline| {
+                    let _guard = write.then(|| writes.lock_for(deadline));
+                    std::thread::sleep(busy);
+                    Ok(())
+                })?;
+                Ok(Representation::new(ReprType::new("text/plain"), vec![]))
+            });
+            let kernel = Kernel::new(Arc::new(
+                EndpointSpace::new().bind(Exact::new("urn:test:evaluate"), endpoint),
+            ));
+            let request = Request::new(Verb::Source, Iri::parse("urn:test:evaluate").unwrap());
+            let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+            let result = if traced {
+                block_on(kernel.issue_traced(request, &Capability::root(), collect.clone()))
+            } else {
+                block_on(kernel.issue(request, &Capability::root()))
+            };
+            let events = collect.0.lock().unwrap();
+            let notes = events
+                .iter()
+                .flat_map(|e| e.notes.iter())
+                .filter(|(k, _)| k == WAIT_NOTE)
+                .map(|(_, v)| v.clone())
+                .collect();
+            (result, notes)
+        }
+
+        fn ms(notes: &[String]) -> u64 {
+            assert_eq!(notes.len(), 1, "one wait note: {notes:?}");
+            notes[0].parse().unwrap()
+        }
+
+        /// Hold the store's one read slot (or its writer, when `write`) for `hold` on another
+        /// thread, returning once it is held, and the instant it was.
+        fn hold(store: &DurableStore, write: bool, hold: Duration) -> std::thread::JoinHandle<()> {
+            let (held, holding) = std::sync::mpsc::channel();
+            let store = store.clone();
+            let holder = std::thread::spawn(move || {
+                let writes = Arc::clone(&store.writes);
+                store
+                    .admit("", write, &Capability::root(), None, move |deadline| {
+                        let _guard = write.then(|| writes.lock_for(deadline));
+                        held.send(()).unwrap();
+                        std::thread::sleep(hold);
+                        Ok(())
+                    })
+                    .0
+                    .unwrap();
+            });
+            holding.recv_timeout(Duration::from_secs(5)).unwrap();
+            holder
+        }
+
+        #[test]
+        fn a_read_that_did_not_queue_notes_zero() {
+            let (answer, notes) =
+                through_a_door(&store(), false, None, Duration::from_millis(30), true);
+            answer.unwrap();
+            assert_eq!(notes, vec!["0".to_string()], "its own 30 ms are not a wait");
+        }
+
+        #[test]
+        fn a_read_behind_a_held_slot_notes_the_hold_not_its_work() {
+            let store = store();
+            let asked = Instant::now();
+            let holder = hold(&store, false, Duration::from_millis(250));
+            let (answer, notes) =
+                through_a_door(&store, false, None, Duration::from_millis(600), true);
+            answer.unwrap();
+            holder.join().unwrap();
+            let waited = ms(&notes);
+            // At most the hold (plus scheduling), never its own 600 ms of work.
+            assert!(
+                (150..=250 + 100).contains(&waited),
+                "waited {waited} ms behind a 250 ms hold ({} ms in all)",
+                asked.elapsed().as_millis()
+            );
+        }
+
+        #[test]
+        fn a_read_refused_for_want_of_a_slot_notes_its_budget() {
+            let store = store();
+            let holder = hold(&store, false, Duration::from_millis(400));
+            let (answer, notes) = through_a_door(&store, false, Some("100"), Duration::ZERO, true);
+            assert!(matches!(answer, Err(Error::Unavailable(_))), "{answer:?}");
+            holder.join().unwrap();
+            assert_eq!(notes, vec!["100".to_string()]);
+        }
+
+        #[test]
+        fn an_update_queued_behind_another_notes_its_queue_time() {
+            let store = store();
+            let holder = hold(&store, true, Duration::from_millis(250));
+            let (answer, notes) =
+                through_a_door(&store, true, None, Duration::from_millis(600), true);
+            answer.unwrap();
+            holder.join().unwrap();
+            let waited = ms(&notes);
+            assert!(
+                (150..=250 + 100).contains(&waited),
+                "waited {waited} ms behind a 250 ms update"
+            );
+            // Not queued: rounded up from the microseconds it took to reach the lock.
+            let (answer, notes) =
+                through_a_door(&store, true, None, Duration::from_millis(100), true);
+            answer.unwrap();
+            assert!(ms(&notes) < 50, "{notes:?}");
+        }
+
+        #[test]
+        fn an_update_refused_while_queued_notes_its_budget() {
+            let store = store();
+            let holder = hold(&store, true, Duration::from_millis(400));
+            let (answer, notes) = through_a_door(&store, true, Some("100"), Duration::ZERO, true);
+            assert!(matches!(answer, Err(Error::Timeout(_))), "{answer:?}");
+            holder.join().unwrap();
+            assert_eq!(notes, vec!["100".to_string()]);
+        }
+
+        #[test]
+        fn an_untraced_request_records_nothing() {
+            let (answer, notes) = through_a_door(&store(), false, None, Duration::ZERO, false);
+            answer.unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+        }
     }
 }
