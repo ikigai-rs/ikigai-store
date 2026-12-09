@@ -10,6 +10,9 @@ derives from a 4.3 MB Zotero export; materializing a whole relational database i
 roadmap. A store that survives a restart is the difference between those being viable and
 being a warm-up cost.
 
+> **Upgrade to 0.7.3:** Update `ikigai-store` to `0.7.3` to fix a panic during
+> WebAssembly store evaluations. No data migration or API changes are required.
+
 > **Unreleased upgrade to 0.7.0:** Move to `ikigai-core = "0.5.0"` with
 > `ikigai-store = "0.7.0"`: public APIs carry core types, so this is a minor
 > release. Core 0.5 measures `Invocation::time_left` on operational time; this
