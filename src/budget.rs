@@ -960,7 +960,9 @@ impl EvaluationBudget {
             writing: Arc::default(),
             argument: self.argument.clone(),
             work: self.work.clone(),
+            #[cfg(not(target_family = "wasm"))]
             started: std::time::Instant::now(),
+            #[cfg(not(target_family = "wasm"))]
             locked: Arc::default(),
         };
         on_its_own_thread(
@@ -1006,9 +1008,11 @@ pub(crate) struct Deadline {
     argument: Option<Arc<str>>,
     work: Option<Arc<WorkDescription>>,
     /// When the caller asked: the start of the wait this evaluation notes (ledger #4728).
+    #[cfg(not(target_family = "wasm"))]
     started: std::time::Instant,
     /// How long an update waited for [`WriteLock::lock_for`], measured on the writer thread
     /// when it took the lock, and carried back with the job to the caller that notes it.
+    #[cfg(not(target_family = "wasm"))]
     locked: Arc<std::sync::OnceLock<Duration>>,
 }
 
@@ -1024,7 +1028,9 @@ impl Deadline {
             writing: Arc::default(),
             argument: Some(DOOR_ARGUMENT.into()),
             work: None,
+            #[cfg(not(target_family = "wasm"))]
             started: std::time::Instant::now(),
+            #[cfg(not(target_family = "wasm"))]
             locked: Arc::default(),
         }
     }
@@ -1115,6 +1121,7 @@ impl WriteLock {
         let guard = self.take(Some(Arc::clone(&deadline.state)));
         // The update's wait ends here, on the writer thread (ledger #4728). Only the first
         // take counts, should an update ever lock twice.
+        #[cfg(not(target_family = "wasm"))]
         let _ = deadline.locked.set(deadline.started.elapsed());
         // From here what runs is the update's own evaluation (ledger #4504).
         deadline
@@ -1287,7 +1294,9 @@ where
         writing: Arc::default(),
         argument: Some(DOOR_ARGUMENT.into()),
         work: None,
+        #[cfg(not(target_family = "wasm"))]
         started: std::time::Instant::now(),
+        #[cfg(not(target_family = "wasm"))]
         locked: Arc::default(),
     };
     let Admission { limits, caller } = admission;

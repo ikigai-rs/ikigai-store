@@ -1687,7 +1687,6 @@ impl Endpoint for DumpEndpoint {
             crate::budget::inline_bound(inv, "max_bytes")?,
             self.store.answer_budget().for_capability(inv.capability),
         )?;
-        let started = std::time::Instant::now();
         let store = Arc::clone(&self.store);
         // Memory iteration is not canonical, so it keeps the collected, sorted path.
         // Body size refusals are OverBudget; invoke keeps its existing InvalidArgument.
@@ -1705,6 +1704,7 @@ impl Endpoint for DumpEndpoint {
                 Body::from(bytes),
             ));
         }
+        let started = std::time::Instant::now();
         // Take the snapshot now, not on the first poll: subsequent writes cannot change
         // the version promised by the answer. No quad is read until the body is polled.
         let quads = self
