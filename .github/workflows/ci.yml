@@ -46,4 +46,8 @@ jobs:
     #
     # `wasm-lib: true` keeps the in-memory face honest: it runs with DEFAULT features, so
     # it lints exactly the half of this crate that has no RocksDB in it.
-    with: { features: "*", wasm-lib: true }
+    #
+    # `wasm-test` RUNS tests/wasm_deadline.rs on wasm32 under wasm-bindgen-test-runner. A lint
+    # cannot see a runtime panic: 0.7.2 linted clean and panicked on `Instant::now()` in every
+    # Deadline, stopping browser kernels (ledger #4851).
+    with: { features: "*", wasm-lib: true, wasm-test: wasm_deadline }
