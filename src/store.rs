@@ -919,6 +919,11 @@ impl DurableStore {
         T: Send + 'static,
         F: FnOnce(&Deadline) -> Result<T> + Send + 'static,
     {
+        // A lane a later cap or reserve left too big is refused, never shrunk (ledger #5078).
+        let limits = match self.budget.admission_limits() {
+            Ok(limits) => limits,
+            Err(refusal) => return (Err(refusal), None),
+        };
         let budget = match crate::budget::effective_budget(
             requested,
             self.budget.for_capability(capability),
@@ -932,7 +937,7 @@ impl DurableStore {
             budget,
             &self.evaluations,
             crate::budget::Admission {
-                limits: self.budget.limits(),
+                limits,
                 caller: crate::budget::Caller::of(capability),
             },
             write.then_some(&*self.writer),
