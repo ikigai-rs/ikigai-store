@@ -223,20 +223,29 @@ impl ViewDefinition {
 
     /// The SPARQL SELECT that reads this view's triples out of the store, in one snapshot.
     /// Every IRI was checked by `NamedNode::new`, which admits no `>`, so `<…>` quotes it.
+    ///
+    /// ★ One `UNION` branch per predicate, each with that predicate as a constant, so every
+    /// branch is an index lookup by predicate (or, with a membership rule, by subject and
+    /// predicate). `VALUES ?p { … }` joined to `?s ?p ?o` made a cold view read 25.7 ms
+    /// against 6.5 ms at 500 open and 12,500 closed items, and 349 ms against 195 ms at
+    /// 20,000 and 80,000 (`tests/view_measure.rs`, 2026-12-18).
     fn select(&self) -> String {
-        let values: Vec<String> = self
-            .predicates
-            .iter()
-            .map(|p| format!("<{}>", p.as_str()))
-            .collect();
         let member = match &self.member {
             Some((p, v)) => format!("?s <{}> <{}> . ", p.as_str(), v.as_str()),
             None => String::new(),
         };
+        let branches: Vec<String> = self
+            .predicates
+            .iter()
+            .map(|p| {
+                let p = p.as_str();
+                format!("{{ {member}?s <{p}> ?o BIND (<{p}> AS ?p) }}")
+            })
+            .collect();
         format!(
-            "SELECT ?s ?p ?o WHERE {{ VALUES ?p {{ {} }} GRAPH <{}> {{ {member}?s ?p ?o }} }}",
-            values.join(" "),
-            self.graph.as_str()
+            "SELECT ?s ?p ?o WHERE {{ GRAPH <{}> {{ {} }} }}",
+            self.graph.as_str(),
+            branches.join(" UNION ")
         )
     }
 }

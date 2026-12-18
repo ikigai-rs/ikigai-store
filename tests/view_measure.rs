@@ -2,8 +2,8 @@
 //!
 //! A queue graph shaped like a ledger: `OPEN` open items and `CLOSED` closed ones, each with
 //! a status, a priority, a title, a body, two comments, and for one item in five a
-//! dependency on another item. The query is a `next`: the highest-priority open item none of
-//! whose dependencies is open. It runs unchanged against the graph
+//! dependency on another item. The query is a `next`: the open item with the fewest open
+//! dependencies, then the highest priority. It runs unchanged against the graph
 //! (`urn:iki:store:graph-select`) and against the view of open items' priority and
 //! dependencies (`urn:iki:store:view-select`), and both answers are checked equal.
 //!
@@ -33,9 +33,10 @@ const CLOSED: &str = "urn:x:closed";
 
 fn next_query() -> String {
     format!(
-        "SELECT ?item ?priority WHERE {{ ?item <{STATUS}> <{OPEN}> ; <{PRIORITY}> ?priority . \
-         FILTER NOT EXISTS {{ ?item <{BLOCKED_BY}> ?dep . ?dep <{STATUS}> <{OPEN}> }} }} \
-         ORDER BY DESC(?priority) ?item LIMIT 1"
+        "SELECT ?item ?priority (COUNT(?dep) AS ?blockers) WHERE {{ \
+         ?item <{STATUS}> <{OPEN}> ; <{PRIORITY}> ?priority . \
+         OPTIONAL {{ ?item <{BLOCKED_BY}> ?dep . ?dep <{STATUS}> <{OPEN}> }} }} \
+         GROUP BY ?item ?priority ORDER BY ?blockers DESC(?priority) ?item LIMIT 1"
     )
 }
 
