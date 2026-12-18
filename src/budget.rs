@@ -91,6 +91,12 @@
 //!   fingerprint of the scopes would be a key the caller can rotate (see `Caller`). A read
 //!   past its share or the pool waits within its budget and is refused at once while what it
 //!   may use is all overdue, naming whose share it was and how a host raises it.
+//! - **A host may give some callers a lane page reads cannot take** (ledger #5078). An
+//!   [agent lane](TimeBudget::with_lane) of the cap's slots is taken from the pool, and only a
+//!   capability holding exactly [`CAP_LANE_AGENT`] uses it, before the pool: gonk's agents,
+//!   whose short reads would otherwise wait behind page reads that fill the pool. A full lane
+//!   falls back to the pool, and a holder keeps to its own principal's share: a priority on
+//!   slots, never an exemption. With no lane (the default) admission is 0.7.2's.
 //!
 //! The real fix for this layer is upstream: `spareval` checking its token in those loops.
 //!
@@ -254,6 +260,20 @@ pub const CAP_RESERVE: &str = "urn:cap:store:reserve";
 /// (ledger #1002). See [`TimeBudget::with_reserve`].
 pub const DEFAULT_RESERVE: usize = 1;
 
+/// The grant that puts a caller in the store's AGENT LANE (ledger #5078):
+/// `urn:cap:store:lane:name:agent`. A host gives it to the clients whose short reads should
+/// not wait behind page reads (gonk's agents, design note `docs/design/working-reserve.md` in
+/// ikigai-gonk), and sizes the lane with [`TimeBudget::with_lane`].
+///
+/// ★ **Matched EXACTLY**, as [`CAP_RESERVE`] is ([`Capability::allows`]): no wildcard
+/// (`urn:cap:store:*`, `urn:cap:*`, `urn:cap:store:lane:*`) reaches it. Root is the host and
+/// never needs it. It is not in the reserve family and grants no authority, only a PRIORITY
+/// on slots: a holder may take a free lane slot before the pool, and is still bounded by its
+/// own principal's [share](TimeBudget::with_caller_share). A holder of [`CAP_RESERVE`] too is
+/// the host. Like [`CAP_RESERVE`] it only raises: attenuating it away makes an ordinary
+/// caller again. A store older than 0.7.3 ignores it, which loses only the priority.
+pub const CAP_LANE_AGENT: &str = "urn:cap:store:lane:name:agent";
+
 /// The most operands one join may have after the planner flattens it: **32** — the same
 /// number, walk and reasoning as `ikigai-sparql`'s.
 ///
@@ -332,6 +352,8 @@ pub struct TimeBudget {
     reserve: Option<usize>,
     /// One caller's share as the host set it, or `None` for the default (half the pool).
     share: Option<usize>,
+    /// The agent lane's slots as the host set them ([`TimeBudget::with_lane`]); 0 is no lane.
+    lane: usize,
 }
 
 impl PartialEq for TimeBudget {
@@ -342,6 +364,7 @@ impl PartialEq for TimeBudget {
             && mine.cap.max == theirs.cap.max
             && mine.reserve == theirs.reserve
             && mine.share == theirs.share
+            && mine.lane == theirs.lane
     }
 }
 
@@ -359,6 +382,7 @@ impl Default for TimeBudget {
             },
             reserve: None,
             share: None,
+            lane: 0,
         }
     }
 }
@@ -446,6 +470,9 @@ pub(crate) struct Limits {
     /// The most one caller may hold: at least 1, at most [`pool`](Self::pool).
     share: usize,
     share_set_by_host: bool,
+    /// Slots taken from the pool for holders of [`CAP_LANE_AGENT`] ([`Caller::Lane`]): at
+    /// most `cap.max - reserve - 1`, so the pool keeps one (ledger #5078). 0 is no lane.
+    lane: usize,
 }
 
 impl Limits {
@@ -460,9 +487,26 @@ impl Limits {
             .limits()
     }
 
-    /// The slots every caller but the host shares: the cap less the reserve, at least 1.
+    /// The slots every caller but the host shares: the cap less the reserve and the agent
+    /// lane, at least 1. A lane holder may use these too, once the lane is full.
     fn pool(&self) -> usize {
-        self.cap.max - self.reserve
+        self.cap.max - self.reserve - self.lane
+    }
+
+    /// How the refusal at the pool says what the pool is: `the cap of 4 less 1 reserved for
+    /// the host`, and with a lane `... and 2 for the agent lane`. Without one it is the
+    /// sentence it was through 0.7.2.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))] // nothing is refused on wasm
+    fn pool_from(&self) -> String {
+        let (max, reserve, lane) = (self.cap.max, self.reserve, self.lane);
+        if lane == 0 {
+            format!("the cap of {max} less {reserve} reserved for the host")
+        } else {
+            format!(
+                "the cap of {max} less {reserve} reserved for the host and {lane} for the \
+                 agent lane"
+            )
+        }
     }
 
     /// The sentence a refusal at the shared pool or at one caller's share ends with: the
@@ -490,12 +534,19 @@ impl Limits {
         } else {
             "this store's"
         };
+        let lane = match self.lane {
+            0 => String::new(),
+            lane => format!(
+                "{lane} more is the agent lane (`TimeBudget::with_lane`), used first by a \
+                 capability holding `{CAP_LANE_AGENT}`, which still keeps to its own share. "
+            ),
+        };
         format!(
             "One caller is one principal, and every capability that names none (every \
              anonymous request among them) is ONE caller. One caller's share of {share} is \
              {share_from}; of {owner} cap of {max}, {reserve} is reserved for the host, \
              {reserve_from}, and is used only by root and by a capability holding \
-             `{CAP_RESERVE}`. A host raises a caller's share with \
+             `{CAP_RESERVE}`. {lane}A host raises a caller's share with \
              `TimeBudget::with_caller_share` and gives its own jobs `{CAP_RESERVE}`. {}",
             self.cap.origin_for(consumer)
         )
@@ -530,6 +581,11 @@ pub(crate) enum Caller {
     Named(Arc<str>),
     /// The one share every capability without a principal counts against.
     Unnamed,
+    /// A holder of [`CAP_LANE_AGENT`] (ledger #5078): may use a free slot of the agent lane
+    /// before the pool, and is counted against the SAME share as its principal would be
+    /// without it (`None` for the one principal-less share). The lane is a priority on slots,
+    /// never an exemption from the share.
+    Lane(Option<Arc<str>>),
 }
 
 impl Caller {
@@ -538,8 +594,13 @@ impl Caller {
         if capability.allows(CAP_RESERVE) {
             return Caller::Host;
         }
-        match capability.principal() {
-            Some(principal) => Caller::Named(Arc::from(principal)),
+        let principal = capability.principal().map(Arc::from);
+        // EXACT, as the reserve's: no wildcard reaches the lane (ledger #5078).
+        if capability.allows(CAP_LANE_AGENT) {
+            return Caller::Lane(principal);
+        }
+        match principal {
+            Some(principal) => Caller::Named(principal),
             None => Caller::Unnamed,
         }
     }
@@ -551,6 +612,7 @@ impl Caller {
             Caller::Host => None,
             Caller::Named(principal) => Some(Some(Arc::clone(principal))),
             Caller::Unnamed => Some(None),
+            Caller::Lane(principal) => Some(principal.clone()),
         }
     }
 
@@ -561,6 +623,10 @@ impl Caller {
             Caller::Host => "the host".to_string(),
             Caller::Named(principal) => format!("the principal <{principal}>"),
             Caller::Unnamed => "callers that name no principal (one caller together)".to_string(),
+            Caller::Lane(Some(principal)) => format!("the principal <{principal}>"),
+            Caller::Lane(None) => {
+                "callers that name no principal (one caller together)".to_string()
+            }
         }
     }
 }
@@ -641,9 +707,10 @@ impl TimeBudget {
     /// request among them, is ONE caller: see the module docs for why not a fingerprint.
     /// Root and a capability holding [`CAP_RESERVE`] have no share; the cap bounds them.
     ///
-    /// The default is half of what the cap leaves after the [reserve](Self::with_reserve),
-    /// and at least 1; a share the host sets is clamped to between 1 and that remainder, so
-    /// it is always below the cap whenever there is a reserve.
+    /// The default is half of what the cap leaves after the [reserve](Self::with_reserve)
+    /// and the [agent lane](Self::with_lane), and at least 1; a share the host sets is clamped
+    /// to between 1 and that remainder, so it is always below the cap whenever there is a
+    /// reserve. A lane holder keeps to the same share.
     ///
     /// ```
     /// use ikigai_store::budget::TimeBudget;
@@ -658,6 +725,62 @@ impl TimeBudget {
     pub fn with_caller_share(mut self, n: usize) -> Self {
         self.share = Some(n);
         self
+    }
+
+    /// How many of the pool's slots are the AGENT LANE (ledger #5078): slots a holder of
+    /// [`CAP_LANE_AGENT`] takes first, which no other caller may take, so an agent's short
+    /// read does not wait behind page reads that fill the pool. The pool every other caller
+    /// shares becomes `max_overdue - reserve - n`.
+    ///
+    /// - A holder takes a free lane slot, and once the lane is full falls back to the pool.
+    /// - A holder stays bounded by its OWN principal's [share](Self::with_caller_share); the
+    ///   lane is a priority on slots, never an exemption from the share.
+    /// - The host's [reserve](Self::with_reserve) is unchanged, and the host may use any slot.
+    /// - 0, the default, is no lane: the pool, the shares and the refusals are 0.7.2's.
+    ///
+    /// ★ **Refused, naming `lane`, when it would leave the pool no slot**: `n` must be at most
+    /// `max_overdue - reserve - 1`, against the cap and reserve this budget has NOW, so set
+    /// those first. A later [`with_max_overdue`](Self::with_max_overdue) or
+    /// [`with_reserve`](Self::with_reserve) that leaves less room shrinks the lane to keep
+    /// one pool slot, as the reserve is clamped to the cap; [`lane`](Self::lane) says what
+    /// applies.
+    ///
+    /// ```
+    /// use ikigai_store::budget::TimeBudget;
+    /// use std::time::Duration;
+    ///
+    /// let budget = TimeBudget::new(Duration::from_millis(500))
+    ///     .with_max_overdue(6)
+    ///     .with_reserve(1);
+    /// assert_eq!(budget.lane(), 0, "no lane unless the host sets one");
+    /// assert_eq!(budget.with_lane(2).unwrap().lane(), 2);
+    /// assert_eq!(budget.with_lane(4).unwrap().lane(), 4, "the pool keeps one slot");
+    /// let refused = budget.with_lane(5).unwrap_err().to_string();
+    /// assert!(refused.contains("lane"), "{refused}");
+    /// ```
+    pub fn with_lane(mut self, n: usize) -> Result<Self> {
+        let (max, reserve) = (self.max_overdue.max, self.reserve());
+        let most = max - reserve - 1;
+        if n > most {
+            return Err(Error::InvalidArgument {
+                name: "lane".to_string(),
+                detail: format!(
+                    "an agent lane of {n} slots leaves the callers' pool none: the lane may be \
+                     at most the cap less the host's reserve less 1, here {max} - {reserve} - 1 \
+                     = {most}, so at least one slot is always left to callers without \
+                     `{CAP_LANE_AGENT}`. Lower the lane (`TimeBudget::with_lane`), or raise the \
+                     cap first (`TimeBudget::with_max_overdue`)"
+                ),
+            });
+        }
+        self.lane = n;
+        Ok(self)
+    }
+
+    /// The agent lane's slots, as clamped to leave the pool one. See
+    /// [`with_lane`](Self::with_lane).
+    pub fn lane(&self) -> usize {
+        self.limits().lane
     }
 
     /// The cap on reads in flight, and so on overdue evaluations.
@@ -684,7 +807,8 @@ impl TimeBudget {
             .reserve
             .unwrap_or(DEFAULT_RESERVE)
             .min(cap.max.saturating_sub(1));
-        let pool = cap.max - reserve;
+        let lane = self.lane.min(cap.max - reserve - 1);
+        let pool = cap.max - reserve - lane;
         let share = match self.share {
             Some(n) => n.clamp(1, pool),
             None => (pool / 2).max(1),
@@ -695,6 +819,7 @@ impl TimeBudget {
             reserve_set_by_host: self.reserve.is_some(),
             share,
             share_set_by_host: self.share.is_some(),
+            lane,
         }
     }
 
@@ -1834,7 +1959,11 @@ where
 ///   ([`Limits::pool`]), so the reserve is always free for the host;
 /// - **one caller** (one principal, or the one share of every capability without a
 ///   principal) may hold at most its share ([`Limits::share`]), so one caller leaves the
-///   others room.
+///   others room;
+/// - **a holder of [`CAP_LANE_AGENT`]** ([`Caller::Lane`], ledger #5078) may also use the
+///   agent lane's slots ([`Limits::lane`]), which are taken out of the pool and which no other
+///   caller may use; it takes a lane slot first, the pool once the lane is full, and is
+///   still bounded by its share.
 ///
 /// Updates hold no slot but are counted overdue against their caller and the shared pool like
 /// reads, and refused at once on the same terms. The STORE-WIDE at-once refusal reads only
@@ -1872,8 +2001,15 @@ struct Counts {
     writes: usize,
     /// The updates among `writes` whose callers gave up, each holding its thread.
     overdue_writes: usize,
-    /// Every caller but the host, together: what [`Limits::pool`] bounds.
+    /// Every caller but the host, together, lane holders included. What [`Limits::pool`]
+    /// bounds is this less what the agent lane holds ([`Counts::pool_used`]).
     shared: Tally,
+    /// The holders of [`CAP_LANE_AGENT`] ([`Caller::Lane`]) among `shared` (ledger #5078).
+    /// They take lane slots first, so up to [`Limits::lane`] of theirs are on the lane and
+    /// the rest on the pool. Counting it so, rather than recording which slot each read took,
+    /// moves a holder's pool read onto a lane slot the moment one comes free, which only
+    /// frees the pool sooner.
+    lane: Tally,
     /// Each caller but the host: what [`Limits::share`] bounds. Keyed by principal, `None`
     /// for the one share of every capability without one; an entry goes when it is empty.
     callers: HashMap<Option<Arc<str>>, Tally>,
@@ -1914,6 +2050,9 @@ impl Counts {
             return;
         };
         change(&mut self.shared);
+        if matches!(caller, Caller::Lane(_)) {
+            change(&mut self.lane);
+        }
         let tally = self.callers.entry(key.clone()).or_default();
         change(tally);
         if *tally == Tally::default() {
@@ -1921,9 +2060,29 @@ impl Counts {
         }
     }
 
+    /// What the callers hold of the POOL: all of theirs but what the agent lane holds. With
+    /// no lane it is `shared`, as it was through 0.7.2.
+    fn pool_used(&self, limits: &Limits) -> Tally {
+        Tally {
+            running: self.shared.running - self.lane.running.min(limits.lane),
+            overdue: self.shared.overdue - self.lane.overdue.min(limits.lane),
+        }
+    }
+
+    /// Whether `caller` may not use the pool now, by `count` of what is in it: for a lane
+    /// holder only while the lane is full too, by the same count of its own.
+    fn pool_full(&self, limits: &Limits, caller: &Caller, count: impl Fn(&Tally) -> usize) -> bool {
+        let pool_full = count(&self.pool_used(limits)) >= limits.pool();
+        match caller {
+            Caller::Lane(_) => pool_full && count(&self.lane) >= limits.lane,
+            _ => pool_full,
+        }
+    }
+
     /// Whether `caller` must be refused AT ONCE: what it may use is all held by overdue
     /// evaluations, so waiting is unlikely to help within a budget. Store first, then the
-    /// pool, then the caller's own share, so a full store reads as a full store.
+    /// pool (and, for a lane holder, the lane), then the caller's own share, so a full store
+    /// reads as a full store.
     fn overdue_full(&self, limits: &Limits, caller: &Caller) -> Option<Full> {
         if self.overdue_reads >= limits.cap.max {
             return Some(Full::Store);
@@ -1931,7 +2090,7 @@ impl Counts {
         if *caller == Caller::Host {
             return None;
         }
-        if self.shared.overdue >= limits.pool() {
+        if self.pool_full(limits, caller, |t| t.overdue) {
             return Some(Full::Pool);
         }
         if self.tally(caller).overdue >= limits.share {
@@ -1948,7 +2107,7 @@ impl Counts {
         if *caller == Caller::Host {
             return None;
         }
-        if self.shared.running >= limits.pool() {
+        if self.pool_full(limits, caller, |t| t.running) {
             return Some(Full::Pool);
         }
         if self.tally(caller).running >= limits.share {
@@ -2114,12 +2273,11 @@ fn at_the_cap(
         Full::Pool => format!(
             "Retry shortly. {} SPARQL evaluations by this store's callers are still running \
              after their callers' time budgets ran out (the most its callers may have together \
-             is {}, the cap of {} less {} reserved for the host); {partway} callers' new ones \
-             are refused until one finishes. The host's own are not. {}",
-            counts.shared.overdue,
+             is {}, {}); {partway} callers' new ones are refused until one finishes. The \
+             host's own are not. {}",
+            counts.pool_used(limits).overdue,
             limits.pool(),
-            limits.cap.max,
-            limits.reserve,
+            limits.pool_from(),
             limits.shares()
         ),
         Full::Share => format!(
@@ -2175,12 +2333,11 @@ fn no_slot(
         ),
         Full::Pool => format!(
             "Retry shortly. {} SPARQL evaluations by this store's callers are running, and the \
-             most its callers may run together is {} (the cap of {} less {} reserved for the \
-             host); none ended within this request's time budget of {ms} ms. {}",
-            counts.shared.running,
+             most its callers may run together is {} ({}); none ended within this request's \
+             time budget of {ms} ms. {}",
+            counts.pool_used(limits).running,
             limits.pool(),
-            limits.cap.max,
-            limits.reserve,
+            limits.pool_from(),
             limits.shares()
         ),
         Full::Share => format!(
@@ -2216,14 +2373,12 @@ fn capacity_refusal(
             limits.cap.origin_for(true),
         ),
         Full::Pool => (
-            counts.shared,
+            counts.pool_used(limits),
             "by this evaluation budget's callers".to_string(),
             format!(
-                "the most its callers may have together is {}, the cap of {} less {} reserved \
-                 for the host",
+                "the most its callers may have together is {}, {}",
                 limits.pool(),
-                limits.cap.max,
-                limits.reserve
+                limits.pool_from()
             ),
             limits.shares_for(true),
         ),
@@ -4658,5 +4813,352 @@ pub(crate) mod tests {
             "<urn:s> <urn:p> <urn:o> . ".repeat(10_000)
         );
         check_update(&parse(&data), "content").unwrap();
+    }
+
+    // ------------------------------------------------------------ the agent lane (ledger #5078)
+
+    /// Take a slot for `caller` through the real admission path, giving up after a few ms:
+    /// `Ok(())` when admitted, the refusal otherwise. Nothing releases it; each test has a
+    /// fresh count.
+    fn take(evaluations: &Evaluations, limits: &Limits, caller: &Caller) -> Result<()> {
+        evaluations
+            .reserve(limits, caller, Duration::from_millis(5), None)
+            .map(|_| ())
+            .map_err(|(refusal, _)| refusal)
+    }
+
+    fn named(who: &str) -> Caller {
+        Caller::Named(Arc::from(format!("urn:example:person:{who}")))
+    }
+
+    fn agent(who: &str) -> Caller {
+        Caller::Lane(Some(Arc::from(format!("urn:example:agent:{who}"))))
+    }
+
+    /// Cap 6, reserve 1, lane 2: the pool is 3, and the host-set share is 3 so the pool, not
+    /// a share, is what fills in the tests that want it full.
+    fn lane_limits() -> Limits {
+        TimeBudget::default()
+            .with_max_overdue(6)
+            .with_reserve(1)
+            .with_caller_share(3)
+            .with_lane(2)
+            .unwrap()
+            .limits()
+    }
+
+    fn pool_refusal(result: Result<()>) -> String {
+        match result {
+            Err(Error::Unavailable(message)) => {
+                assert!(
+                    message.contains("its callers may run together"),
+                    "{message}"
+                );
+                message
+            }
+            other => panic!("expected the pool's refusal, got {other:?}"),
+        }
+    }
+
+    /// ★ The item's case: page readers hold the whole pool, and an agent's read is admitted
+    /// on a lane slot; the refusal the next page reader gets names the lane.
+    #[test]
+    fn a_lane_holder_is_admitted_on_a_lane_slot_while_non_holders_hold_the_whole_pool() {
+        let evaluations = counter();
+        let limits = lane_limits();
+        assert_eq!((limits.reserve, limits.lane, limits.pool()), (1, 2, 3));
+        for who in ["alice", "bob"] {
+            take(&evaluations, &limits, &named(who)).unwrap();
+        }
+        take(&evaluations, &limits, &Caller::Unnamed).unwrap();
+        let refused = pool_refusal(take(&evaluations, &limits, &named("carol")));
+        assert!(
+            refused.contains(
+                "is 3 (the cap of 6 less 1 reserved for the host and 2 for the agent lane)"
+            ),
+            "{refused}"
+        );
+        assert!(refused.contains(CAP_LANE_AGENT), "{refused}");
+
+        take(&evaluations, &limits, &agent("a")).unwrap();
+        let counts = evaluations.counts();
+        assert_eq!((counts.running, counts.lane.running), (4, 1));
+        assert_eq!(counts.pool_used(&limits).running, 3);
+    }
+
+    /// Non-holders never take a lane slot: with the pool full and the whole lane free, they
+    /// wait and are refused, and the lane is still free for an agent afterwards. The host's
+    /// reserve is untouched by the lane.
+    #[test]
+    fn non_holders_never_take_a_lane_slot() {
+        let evaluations = counter();
+        let limits = lane_limits();
+        for who in ["alice", "bob", "carol"] {
+            take(&evaluations, &limits, &named(who)).unwrap();
+        }
+        for caller in [named("dave"), Caller::Unnamed, named("alice")] {
+            pool_refusal(take(&evaluations, &limits, &caller));
+        }
+        assert_eq!(evaluations.counts().lane, Tally::default());
+        take(&evaluations, &limits, &agent("a")).unwrap();
+        take(&evaluations, &limits, &agent("b")).unwrap();
+        // Five of six held: the last is the host's reserve, and only the host gets it.
+        pool_refusal(take(&evaluations, &limits, &agent("c")));
+        take(&evaluations, &limits, &Caller::Host).unwrap();
+        assert_eq!(evaluations.running(), 6);
+    }
+
+    /// A full lane falls back to the pool, and a lane holder there counts against the pool
+    /// like anyone; with both full a holder is refused, naming the pool.
+    #[test]
+    fn a_full_lane_falls_back_to_the_pool() {
+        let evaluations = counter();
+        let limits = lane_limits();
+        take(&evaluations, &limits, &agent("a")).unwrap();
+        take(&evaluations, &limits, &agent("b")).unwrap();
+        take(&evaluations, &limits, &agent("c")).unwrap();
+        {
+            let counts = evaluations.counts();
+            assert_eq!(counts.lane.running, 3);
+            assert_eq!(
+                counts.pool_used(&limits).running,
+                1,
+                "the third is on the pool"
+            );
+        }
+        take(&evaluations, &limits, &named("alice")).unwrap();
+        take(&evaluations, &limits, &named("bob")).unwrap();
+        pool_refusal(take(&evaluations, &limits, &named("carol")));
+        pool_refusal(take(&evaluations, &limits, &agent("d")));
+    }
+
+    /// The lane is a priority on slots, never an exemption from the share: a holder is
+    /// bounded by its OWN principal's share with lane slots free, and that share is the one
+    /// its principal has without the grant too.
+    #[test]
+    fn a_lane_holders_own_share_still_binds() {
+        let evaluations = counter();
+        let limits = TimeBudget::default()
+            .with_max_overdue(6)
+            .with_reserve(1)
+            .with_caller_share(1)
+            .with_lane(2)
+            .unwrap()
+            .limits();
+        take(&evaluations, &limits, &agent("a")).unwrap();
+        let share = |result: Result<()>| match result {
+            Err(Error::Unavailable(message)) => {
+                assert!(
+                    message.contains("the most one caller may run at once is 1"),
+                    "{message}"
+                );
+                message
+            }
+            other => panic!("expected the share's refusal, got {other:?}"),
+        };
+        let refused = share(take(&evaluations, &limits, &agent("a")));
+        assert!(refused.contains("<urn:example:agent:a>"), "{refused}");
+        assert_eq!(
+            evaluations.counts().lane.running,
+            1,
+            "one lane slot still free"
+        );
+
+        // One principal, with and without the grant, is one share.
+        let alice = Caller::Lane(Some(Arc::from("urn:example:person:alice")));
+        take(&evaluations, &limits, &named("alice")).unwrap();
+        share(take(&evaluations, &limits, &alice));
+        // And the principal-less share is one share, lane or not.
+        take(&evaluations, &limits, &Caller::Unnamed).unwrap();
+        share(take(&evaluations, &limits, &Caller::Lane(None)));
+    }
+
+    /// A lane holder's slot and overdue place are given back when its evaluation ends,
+    /// through the real runner, leaving no tally behind.
+    #[test]
+    fn a_lane_holders_slot_is_given_back_when_it_ends() {
+        let evaluations = counter();
+        let limits = lane_limits();
+        let answered = run(
+            "q",
+            false,
+            Duration::from_secs(5),
+            &evaluations,
+            Admission {
+                limits,
+                caller: agent("a"),
+            },
+            None,
+            |_| Ok(7),
+        );
+        assert_eq!(answered.unwrap(), 7);
+        let counts = evaluations.counts();
+        assert_eq!(
+            (counts.running, counts.shared, counts.lane),
+            (0, Tally::default(), Tally::default())
+        );
+        assert!(counts.callers.is_empty());
+    }
+
+    /// While the lane and the pool are all held by OVERDUE work a holder is refused at once,
+    /// as anyone is at a full pool; with a lane slot's work overdue but another lane slot
+    /// free, a holder is admitted.
+    #[test]
+    fn a_lane_holder_is_refused_at_once_only_when_lane_and_pool_are_overdue() {
+        let evaluations = counter();
+        let limits = lane_limits();
+        for caller in [
+            agent("a"),
+            agent("b"),
+            named("alice"),
+            named("bob"),
+            named("carol"),
+        ] {
+            take(&evaluations, &limits, &caller).unwrap();
+            evaluations.abandoned(&caller, true, false);
+        }
+        let started = Instant::now();
+        match evaluations.reserve(&limits, &agent("c"), Duration::from_secs(60), None) {
+            Err((Error::Unavailable(message), waited)) => {
+                assert!(
+                    message.contains("still running after their callers' time budgets"),
+                    "{message}"
+                );
+                assert_eq!(waited, Duration::ZERO);
+            }
+            other => panic!("expected a refusal at once, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(30));
+
+        let evaluations = counter();
+        take(&evaluations, &limits, &agent("a")).unwrap();
+        evaluations.abandoned(&agent("a"), true, false);
+        for who in ["alice", "bob", "carol"] {
+            take(&evaluations, &limits, &named(who)).unwrap();
+            evaluations.abandoned(&named(who), true, false);
+        }
+        take(&evaluations, &limits, &agent("b")).unwrap();
+    }
+
+    /// Lane membership is the EXACT token: no wildcard, family form or neighbor reaches it,
+    /// the reserve outranks it, and attenuating it away makes an ordinary caller.
+    #[test]
+    fn only_the_exact_token_reaches_the_lane() {
+        assert_eq!(
+            Caller::of(&Capability::scoped([CAP_LANE_AGENT])),
+            Caller::Lane(None)
+        );
+        let principal = Capability::scoped(["urn:cap:store:read", CAP_LANE_AGENT])
+            .with_principal("urn:example:agent:a")
+            .unwrap();
+        assert_eq!(Caller::of(&principal), agent("a"));
+        for near in [
+            "urn:cap:*",
+            "urn:cap:store:*",
+            "urn:cap:store:lane:*",
+            "urn:cap:store:lane:name:*",
+            "urn:cap:store:lane:name:agents",
+            "urn:cap:store:lane:agent",
+            "urn:cap:store:lane",
+        ] {
+            assert_eq!(
+                Caller::of(&Capability::scoped(["urn:cap:store:read", near])),
+                Caller::Unnamed,
+                "{near} must not reach the lane"
+            );
+        }
+        assert_eq!(
+            Caller::of(&Capability::scoped([CAP_LANE_AGENT, CAP_RESERVE])),
+            Caller::Host
+        );
+        assert_eq!(Caller::of(&Capability::root()), Caller::Host);
+        assert_eq!(
+            Caller::of(
+                &Capability::scoped(["urn:cap:store:read", CAP_LANE_AGENT])
+                    .attenuate(["urn:cap:store:read"])
+            ),
+            Caller::Unnamed
+        );
+    }
+
+    /// Lane 0, the default, is 0.7.2's admission: the same limits, and a holder of the token
+    /// is admitted and refused exactly as the same caller without it, word for word.
+    #[test]
+    fn lane_zero_is_the_admission_of_0_7_2() {
+        for budget in [
+            TimeBudget::default(),
+            TimeBudget::default().with_max_overdue(4),
+            TimeBudget::default()
+                .with_max_overdue(8)
+                .with_reserve(2)
+                .with_caller_share(3),
+        ] {
+            let (unset, zero) = (budget.limits(), budget.with_lane(0).unwrap().limits());
+            assert_eq!(budget, budget.with_lane(0).unwrap());
+            for limits in [unset, zero] {
+                assert_eq!(limits.lane, 0);
+                assert_eq!(limits.pool(), limits.cap.max - limits.reserve);
+            }
+        }
+        let limits = TimeBudget::default()
+            .with_max_overdue(4)
+            .with_lane(0)
+            .unwrap()
+            .limits();
+        let refusals = |holder: bool| {
+            let evaluations = counter();
+            let caller = |c: Caller| match (holder, c) {
+                (true, Caller::Unnamed) => Caller::Lane(None),
+                (_, c) => c,
+            };
+            // The pool of 3 (share 1): two principals and the principal-less share fill it.
+            take(&evaluations, &limits, &named("alice")).unwrap();
+            take(&evaluations, &limits, &named("bob")).unwrap();
+            let third = take(&evaluations, &limits, &caller(Caller::Unnamed));
+            let fourth = take(&evaluations, &limits, &caller(Caller::Unnamed)).unwrap_err();
+            let lane = evaluations.counts().lane;
+            (third.is_ok(), fourth.to_string(), lane)
+        };
+        let (with, without) = (refusals(true), refusals(false));
+        assert_eq!(with.0, without.0);
+        assert_eq!(with.1, without.1, "the same refusal, word for word");
+        assert!(!with.1.contains("lane"), "{}", with.1);
+        assert_eq!(
+            with.2.running, 1,
+            "counted as a lane holder, with no lane to use"
+        );
+    }
+
+    /// The bound `lane <= cap - reserve - 1` is enforced: a larger lane is refused naming the
+    /// setting, against the cap and reserve already set; a later, smaller cap shrinks the
+    /// lane to keep one pool slot.
+    #[test]
+    fn a_lane_that_leaves_the_pool_no_slot_is_refused() {
+        let budget = TimeBudget::default().with_max_overdue(6).with_reserve(1);
+        assert_eq!(budget.with_lane(4).unwrap().limits().pool(), 1);
+        match budget.with_lane(5) {
+            Err(Error::InvalidArgument { name, detail }) => {
+                assert_eq!(name, "lane");
+                assert!(detail.contains("6 - 1 - 1 = 4"), "{detail}");
+                assert!(detail.contains("TimeBudget::with_lane"), "{detail}");
+            }
+            other => panic!("expected the lane to be refused, got {other:?}"),
+        }
+        assert!(budget.with_lane(usize::MAX).is_err());
+        let one = TimeBudget::default().with_max_overdue(1);
+        assert!(
+            one.with_lane(1).is_err(),
+            "a cap of 1 has no room for a lane"
+        );
+        assert_eq!(one.with_lane(0).unwrap().lane(), 0);
+        // A cap of 2 with the default reserve of 1 leaves one pool slot, and no lane.
+        assert!(TimeBudget::default()
+            .with_max_overdue(2)
+            .with_lane(1)
+            .is_err());
+
+        let shrunk = budget.with_lane(4).unwrap().with_max_overdue(3);
+        assert_eq!((shrunk.reserve(), shrunk.lane()), (1, 1));
+        assert_eq!(shrunk.limits().pool(), 1);
     }
 }
