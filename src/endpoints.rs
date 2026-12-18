@@ -1,4 +1,4 @@
-//! The sixteen resources this crate binds, under the namespace it owns.
+//! The eighteen resources this crate binds, under the namespace it owns.
 //!
 //! ```text
 //! urn:iki:store:select           Source  SPARQL SELECT            urn:cap:store:read
@@ -18,6 +18,9 @@
 //! urn:iki:store:load             Sink    bulk-load an RDF doc     urn:cap:store:write
 //! urn:iki:store:graph-written:{graph}
 //!                                Sink    cut one graph's thread   urn:cap:store:write:graph:<iri>
+//! urn:iki:store:view-select      Source  SELECT, one graph's view urn:cap:store:read:graph:<iri>
+//! urn:iki:store:view:graph:{graph}:definition:{digest}
+//!                                Sink    cut one view's thread    urn:cap:store:write:graph:<iri>
 //! ```
 //!
 //! **Two doors in each direction, wide and narrow.** [`CAP_WRITE`] is `DROP ALL`, which
@@ -291,7 +294,7 @@ pub const LOAD_THREAD: &str = "urn:iki:store:load";
 pub const GRAPH_UPDATE_THREAD: &str = "urn:iki:store:graph-update";
 
 /// Where each graph's own thread lives; the rest of the IRI is the graph, encoded.
-const GRAPH_THREAD_PREFIX: &str = "urn:iki:store:graph-written:";
+pub(crate) const GRAPH_THREAD_PREFIX: &str = "urn:iki:store:graph-written:";
 
 /// The golden thread a write confined to `graph` cuts (ledger #3322), and the one a read
 /// confined to `graph` depends on, beside [`UPDATE_THREAD`] and [`LOAD_THREAD`], which a
@@ -366,7 +369,7 @@ const LOAD_FORMATS: [&str; 5] = [
     "application/rdf+xml",
 ];
 
-/// Bind this store's sixteen resources into a space.
+/// Bind this store's eighteen resources into a space.
 ///
 /// The store is moved in: this space and the endpoints in it are the only holders of the
 /// dataset unless the caller took a handle at construction (see
@@ -392,6 +395,7 @@ pub fn space(store: DurableStore) -> EndpointSpace {
                 id,
                 graph_shaped,
                 scoped: false,
+                view: false,
             },
         );
         space = space.bind(
@@ -402,9 +406,23 @@ pub fn space(store: DurableStore) -> EndpointSpace {
                 id: scoped_id,
                 graph_shaped,
                 scoped: true,
+                view: false,
             },
         );
     }
+    // ★ A derived view of one graph (ledger #5109): the scoped SELECT door over the view's
+    // triples instead of the graph's, on the view's own thread. See `crate::view`.
+    space = space.bind(
+        Exact::new("urn:iki:store:view-select"),
+        QueryEndpoint {
+            store: Arc::clone(&store),
+            form: "select",
+            id: "store-view-select",
+            graph_shaped: false,
+            scoped: true,
+            view: true,
+        },
+    );
     let space = space
         .bind(
             Exact::new("urn:iki:store:info"),
@@ -452,6 +470,15 @@ pub fn space(store: DurableStore) -> EndpointSpace {
             UriTemplate::parse(format!("{GRAPH_THREAD_PREFIX}{{graph}}"))
                 .expect("the template is a literal with one trailing variable"),
             GraphWrittenEndpoint,
+        )
+        .bind(
+            UriTemplate::parse(format!(
+                "{}{{graph}}{}{{digest}}",
+                crate::view::VIEW_THREAD_PREFIX,
+                crate::view::VIEW_THREAD_INFIX
+            ))
+            .expect("the template is a literal with two variables separated by a literal"),
+            ViewWrittenEndpoint,
         );
     #[cfg(feature = "text-index")]
     let space = text_doors::bind(space, &store);
@@ -543,6 +570,27 @@ fn cached_under(
     }
 }
 
+/// A view read (ledger #5109): cacheable under the view's own thread and the two store-wide
+/// write threads when its graph is covered, and NOT under the graph's own thread, which every
+/// write to the graph cuts. That omission is the whole point of a view, and it is safe only
+/// because `urn:iki:store:graph-update` cuts the view's thread whenever a write may touch a
+/// predicate the view lists (`crate::view`). [`UPDATE_THREAD`] and [`LOAD_THREAD`] stay: a
+/// broad update and a load can write any graph and neither says which.
+fn view_freshness(
+    rep: Representation,
+    store: &DurableStore,
+    view: &crate::view::ViewDefinition,
+) -> Representation {
+    let covered = store.read_is_covered(Some(view.graph().as_str()));
+    if !store.commit_to_caching(covered) {
+        return rep;
+    }
+    rep.cacheable()
+        .depends_on(UPDATE_THREAD)
+        .depends_on(LOAD_THREAD)
+        .depends_on(view.thread())
+}
+
 // ---------------------------------------------------------------------------- query
 
 /// The trace note a query door adds when it answers uncached because the query calls SPARQL
@@ -602,6 +650,9 @@ struct QueryEndpoint {
     /// Whether this is the graph-scoped twin: takes `graph=` (one IRI or several),
     /// requires a grant for every graph named, and sees nothing else. See `src/scope.rs`.
     scoped: bool,
+    /// Whether this is the view door (ledger #5109): scoped to ONE graph, and reading only
+    /// the triples of the view its `predicates` and `member` define. See `crate::view`.
+    view: bool,
 }
 
 #[async_trait]
@@ -622,6 +673,23 @@ impl Endpoint for QueryEndpoint {
                     return self.reissue_canonical(inv, set).await;
                 }
                 let target = target.map(|set| set.graphs().to_vec());
+                // ★ The view's definition, bounded (ledger #5109), and remembered BEFORE the
+                // view is read, so a write committing after this point finds it and cuts its
+                // thread. `tracked` is false past the store's bound on definitions: the read
+                // is then answered, never cached. See `crate::view`.
+                let view = match (&target, self.view) {
+                    (Some(graphs), true) => {
+                        let definition = crate::view::ViewDefinition::parse(
+                            graphs[0].clone(),
+                            inv.inline_str("predicates")?,
+                            optional_inline_str(inv, "member")?,
+                        )?;
+                        let tracked = self.store.views().remember(&definition);
+                        Some((Arc::new(definition), tracked))
+                    }
+                    _ => None,
+                };
+                let viewed = view.as_ref().map(|(definition, _)| Arc::clone(definition));
                 // ★ Bounded before the parser sees a byte (ledger #915): a stack overflow
                 // in the recursive parser or evaluator aborts the whole host.
                 crate::limits::check_sparql(query, "query")?;
@@ -749,8 +817,20 @@ impl Endpoint for QueryEndpoint {
                                     })?;
                                 prepared = prepared.substitute_variable(variable, term);
                             }
+                            // ★ A view is read out of the store in one snapshot into a store of
+                            // its own, as graph `G`, so the query confined to `G` above reads
+                            // the view and nothing else (ledger #5109).
+                            let materialized = match &viewed {
+                                Some(definition) => Some(crate::view::materialize(
+                                    this.store.dataset(),
+                                    definition,
+                                    deadline,
+                                )?),
+                                None => None,
+                            };
+                            let dataset = materialized.as_ref().unwrap_or(this.store.dataset());
                             let results = prepared
-                                .on_store(this.store.dataset())
+                                .on_store(dataset)
                                 .execute()
                                 .map_err(|e| this.query_error(e, &bound, &hidden))?;
 
@@ -797,6 +877,18 @@ impl Endpoint for QueryEndpoint {
                 if reads_a_live_clock || not_repeatable.is_some() {
                     return Ok(rep.with_uncached_reason(UncachedReason::Declared));
                 }
+                if let Some((definition, tracked)) = &view {
+                    if !tracked {
+                        inv.trace_note(
+                            crate::view::VIEW_UNTRACKED_NOTE,
+                            "this store already remembers as many view definitions as it may, \
+                             so a write could not find this view to invalidate it, and its \
+                             answer is never cached",
+                        );
+                        return Ok(rep.with_uncached_reason(UncachedReason::Declared));
+                    }
+                    return Ok(view_freshness(rep, &self.store, definition));
+                }
                 Ok(with_freshness(
                     rep,
                     &self.store,
@@ -820,7 +912,58 @@ impl Endpoint for QueryEndpoint {
             &RESULT_OUTPUTS
         };
         let form = self.form.to_uppercase();
-        let desc = if self.scoped {
+        let desc = if self.view {
+            Description::new(self.id)
+                .title("SPARQL SELECT over a derived view of one named graph")
+                .summary(format!(
+                    "Evaluate a SPARQL {form} against a view of the named graph `graph`: only \
+                     its triples whose predicate is listed in `predicates` and, with `member`, \
+                     only those of subjects holding the triple `<subject> <P> <V>` that \
+                     `member=\"P V\"` names (P always counts as listed). The view is \
+                     presented as graph `graph` itself, exactly as \
+                     `urn:iki:store:graph-select` presents the graph, so the same query text \
+                     runs unchanged: a bare pattern and `GRAPH <graph>` both read the view. \
+                     Needs exactly the grant that reads the graph, \
+                     `urn:cap:store:read:graph:<IRI>`. The answer is cached on the view's own \
+                     golden thread, `urn:iki:store:view:graph:<encoded graph>:definition:<digest>`, \
+                     and a write to the graph cuts it only when it may touch a listed predicate \
+                     (a write whose predicates cannot be read off its text cuts every view of \
+                     the graph); a broad update and a load cut every view. At most {} \
+                     predicates, IRIs of at most {} bytes. Results of the other family are \
+                     refused as on `urn:iki:store:graph-select`.",
+                    crate::view::MAX_VIEW_PREDICATES,
+                    crate::view::MAX_VIEW_IRI_BYTES,
+                ))
+                .verb(Verb::Source)
+                .verb(Verb::Meta)
+                .requires(CAP_READ_GRAPH)
+                .input(
+                    ArgSpec::new("graph")
+                        .summary(
+                            "The one named graph the view is of. The caller must hold \
+                             `urn:cap:store:read:graph:<IRI>`.",
+                        )
+                        .class(XSD_ANY_URI),
+                )
+                .input(
+                    ArgSpec::new("predicates")
+                        .summary(
+                            "The predicate IRIs the view holds, separated by ASCII \
+                             whitespace. Order and repetition do not matter.",
+                        )
+                        .class(XSD_STRING),
+                )
+                .input(
+                    ArgSpec::new("member")
+                        .summary(
+                            "Two IRIs separated by whitespace, a predicate then a value: only \
+                             subjects holding that triple in the graph are in the view. \
+                             Absent, every subject is.",
+                        )
+                        .class(XSD_STRING)
+                        .optional(),
+                )
+        } else if self.scoped {
             Description::new(self.id)
                 .title(format!("SPARQL {form} confined to named graphs"))
                 .summary(format!(
@@ -920,7 +1063,9 @@ impl Endpoint for QueryEndpoint {
 impl QueryEndpoint {
     /// This endpoint's IRI, for a refusal that has to name it.
     fn iri(&self) -> String {
-        if self.scoped {
+        if self.view {
+            format!("urn:iki:store:view-{}", self.form)
+        } else if self.scoped {
             format!("urn:iki:store:graph-{}", self.form)
         } else {
             format!("urn:iki:store:{}", self.form)
@@ -949,6 +1094,16 @@ impl QueryEndpoint {
             return Ok(None);
         }
         let set = GraphSet::parse(inv.inline_str("graph")?)?;
+        if self.view && set.graphs().len() != 1 {
+            return Err(Error::InvalidArgument {
+                name: "graph".to_string(),
+                detail: format!(
+                    "names {} graphs, and a view is of exactly one graph. Read each graph's \
+                     view separately",
+                    set.graphs().len()
+                ),
+            });
+        }
         let missing: Vec<&NamedNode> = set
             .graphs()
             .iter()
@@ -2144,6 +2299,26 @@ impl Endpoint for GraphUpdateEndpoint {
                         target.as_str()
                     ))
                 })?;
+                // ★ …and the threads of the graph's views this write may touch, at the same
+                // two points (ledger #5109). Read off the text only when the graph has a view.
+                let written = std::sync::OnceLock::new();
+                let classify = || {
+                    written
+                        .get_or_init(|| crate::view::written_by(update))
+                        .clone()
+                };
+                let views = self.store.views().to_cut(&target, classify);
+                announce_view_writes(inv, &views).await.map_err(|e| {
+                    Error::Endpoint(format!(
+                        "issue this write from a shallower call, or bind \
+                         `{}{{graph}}{}{{digest}}` where the write is resolved: writing graph \
+                         <{}> was refused and nothing was applied, because cached reads of its \
+                         views could not be invalidated afterward ({e})",
+                        crate::view::VIEW_THREAD_PREFIX,
+                        crate::view::VIEW_THREAD_INFIX,
+                        target.as_str()
+                    ))
+                })?;
                 // ★ Parsed and evaluated on a stack sized for the update (ledger #915);
                 // `confine::parse` refuses one past the bounds first. See `src/limits.rs`.
                 // ★ Within the caller's time budget, applied only while the caller is still
@@ -2216,6 +2391,13 @@ impl Endpoint for GraphUpdateEndpoint {
                 // and failed (ledger #1105). The request before the write cleared the same
                 // depth, grant and name, so this reaches the same resource.
                 let cut = announce_graph_write(inv, &target).await;
+                // The views are looked up again: one a read named while this write ran must
+                // be cut too, or that read could cache what the write replaced.
+                let views = self.store.views().to_cut(&target, classify);
+                let cut = match (cut, announce_view_writes(inv, &views).await) {
+                    (Err(e), _) | (Ok(()), Err(e)) => Err(e),
+                    (Ok(()), Ok(())) => Ok(()),
+                };
                 let applied = applied?;
                 cut.map_err(|e| {
                     Error::Endpoint(format!(
@@ -2323,6 +2505,103 @@ async fn announce_graph_write(inv: &Invocation<'_>, graph: &NamedNode) -> Result
     }
 }
 
+/// Cut each of `threads`, view threads (ledger #5109), as [`announce_graph_write`] cuts a
+/// graph's: by resolving the [`ViewWrittenEndpoint`] each is named after.
+async fn announce_view_writes(inv: &Invocation<'_>, threads: &[String]) -> Result<()> {
+    for thread in threads {
+        let thread = Iri::parse(thread.as_str()).map_err(|e| Error::Endpoint(e.to_string()))?;
+        match inv.issue(Request::new(Verb::Sink, thread)).await {
+            Err(Error::Endpoint(detail)) if detail == "sub-requests require a kernel context" => {
+                return Ok(())
+            }
+            other => other.map(drop)?,
+        }
+    }
+    Ok(())
+}
+
+/// `urn:iki:store:view:graph:{graph}:definition:{digest}`: a Sink that does nothing but be
+/// written to, so the kernel cuts the view thread named after it (ledger #5109). It needs the
+/// grant that writes the graph, as [`GraphWrittenEndpoint`] does.
+#[derive(Clone)]
+struct ViewWrittenEndpoint;
+
+#[async_trait]
+impl Endpoint for ViewWrittenEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        match inv.request.verb {
+            Verb::Sink => {
+                let encoded = inv.bindings.get("graph").unwrap_or_default();
+                let graph =
+                    graph_of_thread_suffix(encoded).ok_or_else(|| Error::InvalidArgument {
+                        name: "graph".to_string(),
+                        detail: format!(
+                            "`{encoded}` is not a percent-encoded graph IRI. Build this \
+                             resource's name with `ikigai_store::view_thread`"
+                        ),
+                    })?;
+                let digest = inv.bindings.get("digest").unwrap_or_default();
+                if digest.len() != 32
+                    || !digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(Error::InvalidArgument {
+                        name: "digest".to_string(),
+                        detail: format!(
+                            "`{digest}` is not a view digest: 32 lowercase hexadecimal digits. \
+                             Build this resource's name with `ikigai_store::view_thread`"
+                        ),
+                    });
+                }
+                let scope = cap_write_graph(&graph);
+                if !inv.capability.allows(&scope) {
+                    return Err(Error::Denied(
+                        format!(
+                            "invalidating cached reads of a view of graph <{graph}> needs the \
+                             grant `{scope}`, which this capability does not hold"
+                        )
+                        .into(),
+                    ));
+                }
+                Ok(plain(format!("invalidated view {digest} of <{graph}>\n")))
+            }
+            other => Err(unsupported("store-view-written", other)),
+        }
+    }
+
+    fn name(&self) -> &str {
+        "store-view-written"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("store-view-written")
+            .title("Invalidate cached reads of one view of a named graph")
+            .summary(
+                "Cut the golden thread of the view this IRI names, so cached reads of that \
+                 view through `urn:iki:store:view-select` recompute. Changes no data. \
+                 `urn:iki:store:graph-update` does this itself for every write that may touch \
+                 a predicate the view lists. Needs the write grant for the graph.",
+            )
+            .verb(Verb::Sink)
+            .verb(Verb::Meta)
+            .requires(CAP_WRITE_GRAPH)
+            .input(
+                ArgSpec::new("graph")
+                    .binding()
+                    .summary("The graph IRI, percent-encoded as `graph_thread` encodes it.")
+                    .class(XSD_STRING),
+            )
+            .input(
+                ArgSpec::new("digest")
+                    .binding()
+                    .summary("The view definition's digest, as `view_thread` computes it.")
+                    .class(XSD_STRING),
+            )
+            .output("text/plain")
+    }
+}
+
 /// `urn:iki:store:graph-written:{graph}`: a Sink that does nothing but be written to, so the
 /// kernel cuts the [`graph_thread`] named after it.
 ///
@@ -2375,7 +2654,8 @@ impl Endpoint for GraphWrittenEndpoint {
                  cached reads confined to that graph recompute. Changes no data. \
                  `urn:iki:store:graph-update` does this itself after every write; a caller \
                  needs this resource directly only to refresh those reads without writing. \
-                 Needs the write grant for that graph.",
+                 Reads of a view of the graph (`urn:iki:store:view-select`) hang from the \
+                 view's own thread and are not cut here. Needs the write grant for that graph.",
             )
             .verb(Verb::Sink)
             .verb(Verb::Meta)

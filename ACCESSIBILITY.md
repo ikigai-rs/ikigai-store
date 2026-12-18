@@ -22,14 +22,15 @@ conformance claim. Adapted from the
   `urn:iki:store:graph-info`, and the one-line receipts of the writing doors
   (`updated`, `updated <graph>: +<added> -<removed> quads`, `loaded <media type>: +<added>
   quads`, and without the numbers for a caller that may not read), and
-  `urn:iki:store:graph-written:…`'s `invalidated <graph>`.
+  `urn:iki:store:graph-written:…`'s `invalidated <graph>`, and
+  `urn:iki:store:view:graph:…:definition:…`'s `invalidated view <digest> of <graph>`.
 - **Query answers and dumps**: SPARQL result sets and graphs in the syntaxes each door declares,
   and `urn:iki:store:dump`'s N-Quads. They are data for programs that people also read.
 - **Error and refusal messages**: the `Denied`, `InvalidArgument`, `Timeout`, `OverBudget` and
   other errors in `src/endpoints.rs`, `src/budget.rs`, `src/limits.rs`, `src/confine.rs`,
-  `src/scope.rs`, `src/service.rs` and `src/depth.rs`, which a host, or a crate that uses this
+  `src/scope.rs`, `src/service.rs`, `src/depth.rs` and `src/view.rs`, which a host, or a crate that uses this
   one's limits and budget, shows to whoever made the request.
-- **Three trace notes** (`src/endpoints.rs`, `src/budget.rs`):
+- **Four trace notes** (`src/endpoints.rs`, `src/budget.rs`, `src/view.rs`):
   - `WAIT_NOTE`: every evaluation that went through admission adds `wait` to its door's trace
     event, a whole number of milliseconds (rounded up) the evaluation waited for a read slot
     or for the store's writer before its own work began: `0` when it did not wait. A number,
@@ -50,6 +51,10 @@ conformance claim. Adapted from the
     call is named and that the note says the answer is never cached, and `src/repeatable.rs`
     checks that a reason which does not uncache the read (such as `LIMIT`) is not named. That
     is not a readability review.
+  - `VIEW_UNTRACKED_NOTE`: a view read answering uncached because the store already remembers
+    as many view definitions as it may adds `uncached-view-untracked`, a sentence saying so
+    and that the answer is never cached. `tests/views.rs` checks that such a read is not
+    cached; nothing checks the note's wording.
 - `examples/dump-memory.rs` prints timings to a terminal; it is a measurement, not a shipped
   binary.
 
@@ -90,6 +95,8 @@ understands it. Ignored measurement tests are not evidence of a Pass.
 | Running-update cap names the cap and allows recovery | Pass | `src/budget.rs`: `a_write_at_the_writer_cap_is_refused_naming_the_cap_and_the_writer_recovers`, through the command above. |
 | Graph-written and cached-read invalidation refusals | Pass | `tests/graph_freshness.rs`, through the command above. Checks grants, graph names and refused writes when cached reads cannot be invalidated. |
 | Literal-direction binding refusals and preservation | Pass | `tests/directional_bindings.rs`, through the command above with `rdf-12` enabled. Checks `InvalidArgument` on `bindings`, variable names, remedies and direction preservation; does not establish every downstream feature combination. |
+| View definition bound refusals put the action first and name the bound | Pass | `tests/views.rs`: `the_bounds_refuse`, `cargo test --test views` with Cargo 1.100.1 (3acc79c0c 2026-11-05), run on 2026-12-18 for ledger #5109; CI repeats it under `--all-features`. Checks that the predicate-count and IRI-size refusals start with what to do, name `MAX_VIEW_PREDICATES` / `MAX_VIEW_IRI_BYTES` with their numbers, and say what was sent. |
+| View reads refused without the graph's read grant | Pass | `tests/views.rs`: `the_graph_read_grant_suffices_and_nothing_else_does`, same command. Checks that the refusal is `Denied`; the wording is the scoped read's, already covered above. |
 | Info explains the meaning of `covered` in the answer | Fail | Source review on 2026-11-12: `InfoEndpoint` in `src/endpoints.rs` still emits `covered: true` or `covered: false` without an explanation. The endpoint description explains it. |
 | Empty graph list explicitly says there are no readable named graphs | Fail | Source review on 2026-11-12: `GraphsEndpoint` in `src/endpoints.rs` builds an empty string when there are no names. An empty list does not mean an empty store. |
 | Library-error messages always provide a remedy | Fail | Source review on 2026-11-12: `src/endpoints.rs` passes library errors through after `counting quads:`, `listing graphs:` or `looking up <…>:` without adding a remedy. |
@@ -142,3 +149,4 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-11-27 | A read, dump, count or running update past its time budget is now `OverBudget` with the same sentence; an update that only waited for the writer is `Timeout`, with a new sentence that says it waited and to send it again once the writes ahead of it have finished. |
 | 2026-11-27 | The `uncached-now` note now says the query calls `NOW()` on a live clock; a `NOW()` pinned by a temporal corridor is cached and carries no note, and a `NOW()` on the kernel's clock also carries `uncached-not-repeatable`. |
 | 2026-12-03 | Added the `wait` trace note: how many milliseconds an evaluation waited before its own work began. |
+| 2026-12-18 | Added derived graph views: the `invalidated view <digest> of <graph>` receipt, refusals of view definitions past their bounds (action first), and the `uncached-view-untracked` trace note. |

@@ -1,4 +1,4 @@
-//! The module recipe as one test: `ikigai-conformance` walks the sixteen resources
+//! The module recipe as one test: `ikigai-conformance` walks the eighteen resources
 //! [`ikigai_store::space`] binds and reports every violation at once, and holds that
 //! space to the naming rule for an instance-built constructor.
 //!
@@ -144,7 +144,11 @@ fn walk(suite: Suite, store: DurableStore) -> String {
     for unprobed in report.unprobed.iter() {
         // A mutating action with no `content` is never fired under root, and this Sink has
         // none to take. `tests/graph_freshness.rs` fires it and reads its receipt.
-        if unprobed.endpoint == "store-graph-written" && unprobed.check == Check::Outputs {
+        if matches!(
+            unprobed.endpoint.as_str(),
+            "store-graph-written" | "store-view-written"
+        ) && unprobed.check == Check::Outputs
+        {
             continue;
         }
         assert!(
@@ -230,6 +234,20 @@ fn fixtures() -> Suite {
             Fixture::new("store-graph-written", Verb::Sink)
                 .binding("graph", "urn%3Aexample%3Aconformance%3Agraph"),
         )
+        // A view of the scoped graph holding the seeded predicate (ledger #5109), under the
+        // graph's own read grant, which is all a view needs.
+        .fixture(
+            Fixture::new("store-view-select", Verb::Source)
+                .arg("query", FORM_FIXTURES[0].1)
+                .arg("graph", SCOPED_GRAPH)
+                .arg("predicates", "http://purl.org/dc/terms/title")
+                .capability(Capability::scoped([cap_read_graph(SCOPED_GRAPH)])),
+        )
+        .fixture(
+            Fixture::new("store-view-written", Verb::Sink)
+                .binding("graph", "urn%3Aexample%3Aconformance%3Agraph")
+                .binding("digest", "0123456789abcdef0123456789abcdef"),
+        )
         // REQUIRED on the three Sinks as well as the reads: each drop is a firing, and
         // this store is in-memory and the test's own (see the module docs).
         .required_on_mutating()
@@ -244,7 +262,7 @@ fn scoped_id(id: &str) -> String {
 /// read is cacheable exactly like a broad one — it depends on the same three write
 /// threads — and saying so here is what would catch a scoped face that quietly stopped
 /// being cached.
-const READS: [&str; 11] = [
+const READS: [&str; 12] = [
     "store-select",
     "store-ask",
     "store-construct",
@@ -256,6 +274,7 @@ const READS: [&str; 11] = [
     "store-info",
     "store-graphs",
     "store-graph-info",
+    "store-view-select",
 ];
 
 /// ★ The one read that is `live` in EVERY mode, owned stores included: `store-dump` is never
@@ -275,7 +294,7 @@ const NEVER_CACHED: &str = "store-dump";
 /// under a root probe is every graph name in the store, so it belongs with the broad
 /// faces here, and any prefix test would have silently declared it cacheable in the one
 /// walk that exists to catch exactly that mistake.
-const SCOPED_READS: [&str; 5] = [
+const SCOPED_READS: [&str; 6] = [
     "store-graph-select",
     "store-graph-ask",
     "store-graph-construct",
@@ -283,6 +302,8 @@ const SCOPED_READS: [&str; 5] = [
     // Counts one named graph, so it is confined to it exactly as a scoped query is (ledger
     // #147). `store-dump` is NOT here: it reads every graph and the default graph.
     "store-graph-info",
+    // A view of one named graph (ledger #5109): covered exactly when its graph is.
+    "store-view-select",
 ];
 
 #[test]

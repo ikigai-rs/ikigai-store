@@ -115,6 +115,7 @@ where you can.
 | `urn:iki:store:update` | `Sink` | SPARQL UPDATE, whole dataset | `urn:cap:store:write` |
 | `urn:iki:store:graph-update` | `Sink` | SPARQL UPDATE, one named graph | `urn:cap:store:write:graph:<iri>` |
 | `urn:iki:store:load` | `Sink` | bulk-load an RDF document | `urn:cap:store:write` |
+| `urn:iki:store:view-select` | `Source` | SPARQL SELECT over a derived view of one named graph, on the view's own thread (**since 0.7.4**) | `urn:cap:store:read:graph:<iri>` |
 
 One IRI per query form, following `ikigai-sparql`: the form fixes the result family, so
 it fixes the declared outputs and the default `as` too — and a query of the other
@@ -753,6 +754,19 @@ door cuts a graph's thread through a sub-request to
 `urn:iki:store:graph-written:<percent-encoded IRI>`, so that resource has to be reachable
 wherever writes are resolved; a scoped write that cannot reach it is refused with nothing
 applied rather than left to go stale.
+
+**A view is fresher still (since 0.7.4).** `urn:iki:store:view-select` takes the same
+`graph=` and query as `urn:iki:store:graph-select`, plus `predicates=` (the predicate IRIs
+the view holds) and an optional `member="P V"` (only subjects holding `<s> <P> <V>`), and
+answers the unchanged query over just those triples, presented as the graph itself. Its
+answer depends on the view's own thread, `ikigai_store::view_thread`
+(`urn:iki:store:view:graph:<encoded graph>:definition:<digest>`), and the update and load
+threads, not on the graph's thread. A scoped write cuts a view's thread only when its text
+names a listed predicate, or when its predicates cannot be read off its text (a variable
+predicate, `CLEAR`, `DROP`, `COPY`, `MOVE`, `ADD`): a comment on an item leaves a cached view
+of open items' status and priority in place. The store learns each definition from the
+first read that names it and keeps it in memory only. `src/view.rs` has the rules and the
+bounds.
 
 ⚠ **Handing out the `Arc<Store>` hands out a writer the kernel cannot see.** That is not
 held by prose: it is held by the constructors.

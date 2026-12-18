@@ -538,6 +538,7 @@ serde = { version = "1", features = ["derive"] }
 # here.
 serde_json = "1"
 toml = "0.8"
+blake3 = "1"
 tantivy = { version = "0.27.0", optional = true, default-features = false, features = ["mmap"] }
 
 # On wasm, Oxigraph needs its `js` feature (getrandom wasm backend) to build.
