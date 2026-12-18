@@ -364,7 +364,7 @@ impl PartialEq for TimeBudget {
             && mine.cap.max == theirs.cap.max
             && mine.reserve == theirs.reserve
             && mine.share == theirs.share
-            && mine.lane == theirs.lane
+            && self.lane == other.lane
     }
 }
 
@@ -738,12 +738,19 @@ impl TimeBudget {
     /// - The host's [reserve](Self::with_reserve) is unchanged, and the host may use any slot.
     /// - 0, the default, is no lane: the pool, the shares and the refusals are 0.7.2's.
     ///
-    /// ★ **Refused, naming `lane`, when it would leave the pool no slot**: `n` must be at most
-    /// `max_overdue - reserve - 1`, against the cap and reserve this budget has NOW, so set
-    /// those first. A later [`with_max_overdue`](Self::with_max_overdue) or
-    /// [`with_reserve`](Self::with_reserve) that leaves less room shrinks the lane to keep
-    /// one pool slot, as the reserve is clamped to the cap; [`lane`](Self::lane) says what
-    /// applies.
+    /// ★ **Refused, naming `lane`, when it would leave the pool no slot**: the lane may be at
+    /// most `max_overdue - reserve - 1`, whatever order the settings are made in. The lane
+    /// is never shrunk to fit. The same [`Error::InvalidArgument`] naming `lane` comes:
+    ///
+    /// - from `with_lane` itself, against the cap and reserve this budget has when it is
+    ///   called;
+    /// - from [`validate`](Self::validate), against the final configuration, so a host
+    ///   checks it at startup however the builder calls were ordered;
+    /// - from every evaluation the store admits under it (through
+    ///   [`DurableStore::with_time_budget`](crate::DurableStore::with_time_budget) or
+    ///   [`EvaluationBudget::new`]), before any work runs, when a later
+    ///   [`with_max_overdue`](Self::with_max_overdue) or [`with_reserve`](Self::with_reserve)
+    ///   left the lane too big. Nothing is admitted under such a configuration.
     ///
     /// ```
     /// use ikigai_store::budget::TimeBudget;
@@ -757,9 +764,50 @@ impl TimeBudget {
     /// assert_eq!(budget.with_lane(4).unwrap().lane(), 4, "the pool keeps one slot");
     /// let refused = budget.with_lane(5).unwrap_err().to_string();
     /// assert!(refused.contains("lane"), "{refused}");
+    ///
+    /// // A smaller cap set AFTER the lane does not shrink it: the configuration is refused.
+    /// let late = budget.with_lane(2).unwrap().with_max_overdue(3);
+    /// assert_eq!(late.lane(), 2);
+    /// let refused = late.validate().unwrap_err().to_string();
+    /// assert!(refused.contains("lane") && refused.contains("3 - 1 - 1 = 1"), "{refused}");
     /// ```
     pub fn with_lane(mut self, n: usize) -> Result<Self> {
-        let (max, reserve) = (self.max_overdue.max, self.reserve());
+        self.lane = n;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// The agent lane's slots as the host set them with [`with_lane`](Self::with_lane),
+    /// never shrunk: a lane too big for the cap and reserve is refused, not clamped.
+    pub fn lane(&self) -> usize {
+        self.lane
+    }
+
+    /// Check this budget's final configuration: refused with [`Error::InvalidArgument`]
+    /// naming `lane` when the [agent lane](Self::with_lane) leaves the callers' pool no slot
+    /// (`lane > max_overdue - reserve - 1`), whatever order the settings were made in. The
+    /// store makes the same check before it admits any evaluation under this budget; a host
+    /// calls this at startup to fail there instead. Every other setting is clamped, never
+    /// refused, so a budget with no lane always passes.
+    ///
+    /// ```
+    /// use ikigai_store::budget::TimeBudget;
+    /// use std::time::Duration;
+    ///
+    /// let budget = TimeBudget::new(Duration::from_millis(500)).with_max_overdue(6);
+    /// assert!(budget.validate().is_ok());
+    /// let lane = budget.with_lane(2).unwrap();
+    /// assert!(lane.validate().is_ok());
+    /// assert!(lane.with_reserve(4).validate().is_err(), "6 - 4 - 1 leaves room for 1");
+    /// ```
+    pub fn validate(&self) -> Result<()> {
+        self.admission_limits().map(|_| ())
+    }
+
+    /// [`limits`](Self::limits) for admission: refused, naming `lane`, when the lane leaves
+    /// the pool no slot, so no evaluation is ever admitted under a silently shrunk lane.
+    pub(crate) fn admission_limits(&self) -> Result<Limits> {
+        let (max, reserve, n) = (self.max_overdue.max, self.reserve(), self.lane);
         let most = max - reserve - 1;
         if n > most {
             return Err(Error::InvalidArgument {
@@ -768,19 +816,13 @@ impl TimeBudget {
                     "an agent lane of {n} slots leaves the callers' pool none: the lane may be \
                      at most the cap less the host's reserve less 1, here {max} - {reserve} - 1 \
                      = {most}, so at least one slot is always left to callers without \
-                     `{CAP_LANE_AGENT}`. Lower the lane (`TimeBudget::with_lane`), or raise the \
-                     cap first (`TimeBudget::with_max_overdue`)"
+                     `{CAP_LANE_AGENT}`. Lower the lane (`TimeBudget::with_lane`), raise the \
+                     cap (`TimeBudget::with_max_overdue`), or lower the reserve \
+                     (`TimeBudget::with_reserve`)"
                 ),
             });
         }
-        self.lane = n;
-        Ok(self)
-    }
-
-    /// The agent lane's slots, as clamped to leave the pool one. See
-    /// [`with_lane`](Self::with_lane).
-    pub fn lane(&self) -> usize {
-        self.limits().lane
+        Ok(self.limits())
     }
 
     /// The cap on reads in flight, and so on overdue evaluations.
@@ -800,7 +842,10 @@ impl TimeBudget {
     }
 
     /// The cap, reserve and share, clamped against each other, and whether the host set
-    /// each, for the counts and the refusals at them.
+    /// each, for the counts and the refusals at them. The lane is clamped here only so the
+    /// arithmetic cannot underflow for [`reserve`](Self::reserve) and
+    /// [`caller_share`](Self::caller_share); admission goes through
+    /// [`admission_limits`](Self::admission_limits), which refuses such a lane instead.
     pub(crate) fn limits(&self) -> Limits {
         let cap = self.max_overdue;
         let reserve = self
@@ -1064,7 +1109,9 @@ impl EvaluationBudget {
     /// Refused with [`Error::OverBudget`] naming the budget when it runs past it, and with
     /// [`Error::Unavailable`] at once while [`TimeBudget::max_overdue`] are overdue, or when
     /// that many are running and none ends within the budget. On wasm there are no threads and
-    /// `work` runs inline, unbounded in time.
+    /// `work` runs inline, unbounded in time. Refused with [`Error::InvalidArgument`] naming
+    /// `lane`, before `work` runs, when the budget's [agent lane](TimeBudget::with_lane) leaves
+    /// the pool no slot ([`TimeBudget::validate`]).
     pub fn run<T, F>(
         &self,
         text: &str,
@@ -1076,6 +1123,8 @@ impl EvaluationBudget {
         T: Send + 'static,
         F: FnOnce(&CancellationToken) -> Result<T> + Send + 'static,
     {
+        // A lane a later cap or reserve left too big is refused, never shrunk (ledger #5078).
+        let limits = self.budget.admission_limits()?;
         let budget = effective_budget(requested, self.budget.for_capability(capability))?;
         let deadline = Deadline {
             token: CancellationToken::new(),
@@ -1093,7 +1142,7 @@ impl EvaluationBudget {
         on_its_own_thread(
             text,
             &self.evaluations,
-            self.budget.limits(),
+            limits,
             Caller::of(capability),
             None,
             deadline,
@@ -5130,8 +5179,8 @@ pub(crate) mod tests {
     }
 
     /// The bound `lane <= cap - reserve - 1` is enforced: a larger lane is refused naming the
-    /// setting, against the cap and reserve already set; a later, smaller cap shrinks the
-    /// lane to keep one pool slot.
+    /// setting, against the cap and reserve already set. A later, smaller cap is the next
+    /// test's.
     #[test]
     fn a_lane_that_leaves_the_pool_no_slot_is_refused() {
         let budget = TimeBudget::default().with_max_overdue(6).with_reserve(1);
@@ -5156,9 +5205,41 @@ pub(crate) mod tests {
             .with_max_overdue(2)
             .with_lane(1)
             .is_err());
+    }
 
-        let shrunk = budget.with_lane(4).unwrap().with_max_overdue(3);
-        assert_eq!((shrunk.reserve(), shrunk.lane()), (1, 1));
-        assert_eq!(shrunk.limits().pool(), 1);
+    /// The bound holds whatever order the host sets things in (ledger #5078 rework): a lane
+    /// set before a smaller cap or a larger reserve is never shrunk; the final configuration
+    /// is refused, naming `lane`, by `validate` and by every admission under it.
+    #[test]
+    fn a_lane_left_too_big_by_a_later_cap_or_reserve_is_refused_not_shrunk() {
+        let lane = TimeBudget::default()
+            .with_max_overdue(6)
+            .with_reserve(1)
+            .with_lane(2)
+            .unwrap();
+        for (late, arithmetic) in [
+            (lane.with_max_overdue(3), "3 - 1 - 1 = 1"),
+            (lane.with_reserve(4), "6 - 4 - 1 = 1"),
+        ] {
+            assert_eq!(late.lane(), 2, "the lane is never shrunk");
+            let refusals = [
+                late.validate().map(|_| ()),
+                late.admission_limits().map(|_| ()),
+                EvaluationBudget::new(late).run("ASK {}", &Capability::root(), None, |_| Ok(())),
+            ];
+            for refusal in refusals {
+                match refusal {
+                    Err(Error::InvalidArgument { name, detail }) => {
+                        assert_eq!(name, "lane");
+                        assert!(detail.contains(arithmetic), "{detail}");
+                        assert!(detail.contains("TimeBudget::with_lane"), "{detail}");
+                    }
+                    other => panic!("expected the lane to be refused, got {other:?}"),
+                }
+            }
+        }
+        // The same order with room to spare is accepted.
+        assert!(lane.with_max_overdue(4).validate().is_ok());
+        assert!(TimeBudget::default().with_max_overdue(1).validate().is_ok());
     }
 }

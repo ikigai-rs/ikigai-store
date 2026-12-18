@@ -157,6 +157,37 @@ fn the_lane_is_sized_at_startup_and_bounded() {
     assert_eq!(budget.with_lane(2).unwrap().lane(), 2);
 }
 
+/// The bound holds whatever order the host configures in (ledger #5078 rework): a lane set
+/// before a smaller cap, or a larger reserve, is never silently shrunk. The final budget is
+/// refused by `validate`, and the store it is given to refuses every read, the host's too,
+/// with the same `InvalidArgument` naming `lane`, before any evaluation runs.
+#[test]
+fn a_lane_left_too_big_by_a_later_setting_is_refused_by_the_store() {
+    let lane = TimeBudget::new(Duration::from_millis(300))
+        .with_max_overdue(4)
+        .with_lane(2)
+        .expect("a lane of 2 leaves the pool 1");
+    for (late, arithmetic) in [
+        (lane.with_max_overdue(3), "3 - 1 - 1 = 1"),
+        (lane.with_reserve(2), "4 - 2 - 1 = 1"),
+    ] {
+        assert_eq!(late.lane(), 2, "never shrunk");
+        let refused = late.validate().unwrap_err();
+        assert!(refused.to_string().contains(arithmetic), "{refused}");
+        let store = DurableStore::in_memory().unwrap().with_time_budget(late);
+        let kernel = Kernel::new(Arc::new(space(store)));
+        for capability in [Capability::root(), reader("alice"), agent(CAP_LANE_AGENT)] {
+            match select(&kernel, &capability, "SELECT * WHERE { ?s ?p ?o }") {
+                Err(Error::InvalidArgument { name, detail }) => {
+                    assert_eq!(name, "lane");
+                    assert!(detail.contains(arithmetic), "{detail}");
+                }
+                other => panic!("expected the lane to be refused, got {other:?}"),
+            }
+        }
+    }
+}
+
 /// The reproduction: the same store with no lane (0.7.2's admission) refuses the agent's read
 /// once two readers' runaways fill the pool, exactly as it refuses any page reader.
 #[test]
