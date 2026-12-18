@@ -28,6 +28,7 @@
 //! urn:iki:store:update           Sink    SPARQL UPDATE, all of it urn:cap:store:write
 //! urn:iki:store:graph-update     Sink    SPARQL UPDATE, one graph urn:cap:store:write:graph:<iri>
 //! urn:iki:store:load             Sink    bulk-load an RDF doc     urn:cap:store:write
+//! urn:iki:store:view-select      Source  SELECT, one graph's view urn:cap:store:read:graph:<iri>
 //! ```
 //!
 //! One IRI per query form, following `ikigai-sparql`: the form fixes the result family,
@@ -309,6 +310,7 @@ pub mod store;
 #[cfg(feature = "text-index")]
 pub mod text;
 mod transfer;
+pub mod view;
 
 pub use budget::{AnswerBudget, EvaluationBudget, TimeBudget};
 pub use config::StoreConfig;
@@ -322,3 +324,4 @@ pub use store::{
 };
 #[cfg(feature = "text-index")]
 pub use text::{TextEnrollment, TextHit, TextQuery};
+pub use view::{view_thread, ViewDefinition};

@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- Add derived graph views (ledger #5109). `urn:iki:store:view-select` takes `graph=`,
+  `predicates=` (the predicate IRIs the view holds) and an optional `member="P V"` (only
+  subjects holding `<s> <P> <V>`; `P` counts as listed), and answers a SPARQL SELECT or ASK
+  over just those triples of the graph, presented as the graph itself, so a query written for
+  `urn:iki:store:graph-select` runs unchanged. It needs exactly the graph's read grant. Its
+  answer depends on the view's own thread, `view_thread(graph, predicates, member)`
+  (`urn:iki:store:view:graph:{graph}:definition:{digest}`, a BLAKE3 digest of the
+  definition), and on the update and load threads, never on the graph's thread.
+  `urn:iki:store:graph-update` cuts a view's thread, before and after its commit as it cuts the
+  graph's, only when the update's text names a listed predicate, or when its predicates cannot
+  be read off the text (a variable predicate, `CLEAR`, `DROP`, `COPY`, `MOVE`, `ADD`), which
+  cuts every view of the graph. A broad update and a load cut every view. Definitions are
+  bounded (`MAX_VIEW_PREDICATES` 64, `MAX_VIEW_IRI_BYTES` 1024, refused with
+  `InvalidArgument`), learned from the first read that names them, and kept in memory only:
+  at most `MAX_VIEWS_PER_GRAPH` (32) per graph and `MAX_VIEWS` (1024) in all, past which a
+  view is answered but never cached. A view holding more than `MAX_VIEW_TRIPLES` (2,000,000)
+  triples is refused. `urn:iki:store:view:graph:{graph}:definition:{digest}` is also a Sink
+  that cuts one view's thread under the graph's write grant.
+
+Upgrade: a patch release; no API or data migration is required. Nothing persisted changes:
+view definitions live in memory, and a restart starts with none, as it starts with every cache
+empty. A consumer reading through `urn:iki:store:graph-select` is unaffected until it moves to
+the view door.
+
 ## 0.7.3 (unreleased)
 
 - Fix a panic when a store evaluation constructs a deadline on `wasm32-unknown-unknown`.

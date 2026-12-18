@@ -272,6 +272,9 @@ pub struct DurableStore {
     /// #1127): a write committed on a freshly spawned thread degrades RocksDB's memtable. See
     /// `budget::Writer`.
     writer: Arc<crate::budget::Writer>,
+    /// The view definitions reads have named, shared by every clone, in memory only (ledger
+    /// #5109). See `crate::view`.
+    views: Arc<crate::view::Views>,
     /// The full-text indexes of the graphs the host enrolled, shared by every clone — see
     /// [`with_text_index`](Self::with_text_index).
     #[cfg(feature = "text-index")]
@@ -324,6 +327,7 @@ impl DurableStore {
             max_load_bytes: crate::limits::MAX_LOAD_BYTES,
             max_scoped_copy_quads: crate::limits::MAX_SCOPED_COPY_QUADS,
             writer: Arc::default(),
+            views: Arc::default(),
             #[cfg(feature = "text-index")]
             text: None,
         })
@@ -382,6 +386,7 @@ impl DurableStore {
             max_load_bytes: crate::limits::MAX_LOAD_BYTES,
             max_scoped_copy_quads: crate::limits::MAX_SCOPED_COPY_QUADS,
             writer: Arc::default(),
+            views: Arc::default(),
             #[cfg(feature = "text-index")]
             text: None,
         })
@@ -1094,6 +1099,11 @@ impl DurableStore {
         if let Some(text) = &self.text {
             text.apply(_graph, _removed, _added);
         }
+    }
+
+    /// The view definitions reads have named (ledger #5109).
+    pub(crate) fn views(&self) -> &crate::view::Views {
+        &self.views
     }
 
     /// A broad write computed no difference: every enrolled graph is stale.
