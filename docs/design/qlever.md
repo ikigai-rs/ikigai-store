@@ -8,13 +8,12 @@ its papers and the outside reports named below, on 2026-12-28. Source links poin
 
 ## Recommendation
 
-Do not replace Oxigraph with QLever. Do not put QLever behind ikigai-store's names for graphs
-with per-graph grants either. It has one global access token. Several of its own features read
-every graph whatever dataset a query names. Its updates are not durable by default and empty its
-whole cache on every write. QLever is worth a measured trial for one job only: a separate,
-read-only module for a large public or sealed dataset (Wikidata, a sealed archive partition)
-that every caller who may read it may read whole. Use one QLever index per such dataset, reached
-only through ikigai-store's doors, and decide after the trial described at the end.
+Do not use QLever to replace Oxigraph, or as a second backend for graphs with per-graph grants.
+It has one global access token, several of its features read every graph whatever dataset a
+query names, and its updates are not durable by default and empty its whole cache on every write.
+It may fit one job, a separate read-only module for a large public or sealed dataset (Wikidata, a
+sealed archive partition) with one index per read grant, reached only through ikigai-store's
+doors, and the measured trial at the end should decide that.
 
 ## Oxigraph and QLever side by side
 
