@@ -198,9 +198,8 @@ That part holds. These paths do not:
 | `ql:has-predicate` and the pattern trick | Scans patterns across all graphs ([`HasPredicateScan.cpp:425-433`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/operation/HasPredicateScan.cpp#L425-L433), [`CheckUsePatternTrick.cpp:166-200`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/CheckUsePatternTrick.cpp#L166-L200)) | Which predicates every subject has in graphs the caller may not read, and their counts |
 | Materialized view named in a query | Scans with `Graphs::All()` ([`MaterializedViews.cpp:879-895`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/MaterializedViews.cpp#L879-L895)); reading a view needs no token | Every row of the view, whichever graphs it came from |
 | `SERVICE ql:text` text search | Planned with no graph check ([`QueryPlanner.cpp:3957-3971`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/QueryPlanner.cpp#L3957-L3971)); `ql:contains-word` instead throws under `FROM` or `GRAPH` ([`QueryPlanner.cpp:675-680`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/QueryPlanner.cpp#L675-L680)) | Words and text records of every graph |
-| `SERVICE <url>` | Every URL is allowed when the allow-list is empty, the default ([`RuntimeParameters.h:260-263`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/global/RuntimeParameters.h#L260-L263), [`Service.cpp:171-190`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/operation/Service.cpp#L171-L190)); redirects are not checked again ([`HttpClient.cpp:342-395`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/util/http/HttpClient.cpp#L342-L395)); the forwarded query carries no dataset ([`Service.cpp:204-206`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/operation/Service.cpp#L204-L206)) | A `SERVICE` back to the same server reads every graph; any other URL is a request from the host's network |
+| `SERVICE <url>` | Every URL is allowed when the allow-list is empty, the default ([`RuntimeParameters.h:260-263`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/global/RuntimeParameters.h#L260-L263), [`Service.cpp:171-190`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/operation/Service.cpp#L171-L190)); the forwarded query carries no dataset ([`Service.cpp:204-206`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/operation/Service.cpp#L204-L206)) | A `SERVICE` back to the same server reads every graph; any other URL is a request from the host's network |
 | A request with no dataset parameters | Default graph is the union of all graphs | Everything |
-| `/watch/<queryId>` WebSocket | No token check ([`WebSocketSession.cpp:118-130`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/util/http/websocket/WebSocketSession.cpp#L118-L130)); a client may choose the query id with a `Query-Id` header ([`Server.cpp:1149-1157`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/Server.cpp#L1149-L1157)) | Another caller's running plan, with sizes and times, and the power to cancel it |
 | Autocompletion | No endpoint of its own; it is ordinary SPARQL issued by the separate `qlever-ui` | Nothing beyond the paths above |
 
 Its own access control is one global token, set with `--access-token`
@@ -212,8 +211,6 @@ Its own access control is one global token, set with `--access-token`
   ([`Server.cpp:595-615`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/Server.cpp#L595-L615)).
 - **How it is checked.** The comparison is constant-time
   ([`Server.cpp:1657-1680`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/Server.cpp#L1657-L1680)).
-- **Where it leaks.** The server writes the token in clear text to its log at startup
-  ([`Server.cpp:89-90`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/Server.cpp#L89-L90)).
 - **Transport.** The server speaks plain HTTP, with no TLS.
 - **Per graph and per user.** There is no permission of either kind.
 
@@ -222,7 +219,7 @@ step with QLever's extensions. That is the class of guard ikigai-store has avoid
 construction. The safe rule is the one in the recommendation: one index per read grant, so that
 nothing behind a QLever process is secret from any caller who may reach it. On top of that, the
 host sets a `SERVICE` allow-list that refuses every IRI (or a build that refuses `SERVICE`), and
-the WebSocket port is never exposed.
+nothing but ikigai-store can reach the port.
 
 ## 5. Limits
 
@@ -243,9 +240,7 @@ the WebSocket port is never exposed.
     is not counted. If the operating system kills the process for memory, every query and every
     update not yet on disk is lost. Patel-Schneider's QLever failures were "due to running out of
     memory".
-- **Cancellation.** There is no HTTP cancel command. Cancelling works through the unauthenticated
-  WebSocket (§4)
-  ([`WebSocketSession.cpp:57-59`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/util/http/websocket/WebSocketSession.cpp#L57-L59)).
+- **Cancellation.** There is no HTTP cancel command.
 - **Result size.** There is no default `LIMIT`. `send=<n>` caps the rows exported, but only for
   QLever's own JSON format
   ([`Server.cpp:1323-1328`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/engine/Server.cpp#L1323-L1328)).
@@ -314,7 +309,7 @@ approximate upper bound" ([docs: Qleverfile](https://docs.qlever.dev/qleverfile/
 | Idea | What it does | As a resource over Oxigraph |
 |---|---|---|
 | Context-sensitive autocompletion | Suggests the next IRI by running a SPARQL query built from the triples joined to the cursor, ranked by count. It relies on precomputed per-subject predicate patterns and prefix search over sorted IDs ([CIKM'22](https://ad-publications.cs.uni-freiburg.de/CIKM_sparql_autocompletion_BKKKS_2022.pdf)) | Yes, as an ordinary scoped `graph-select` built by a client. The patterns would be a derived atom per graph. It costs a scan on Oxigraph, so it fits small stores and needs a budget |
-| Live query analysis | Pushes the running plan, with rows and times per operator, every 50 ms ([`RuntimeParameters.h:133-135`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/global/RuntimeParameters.h#L133-L135)) | Partly. spareval can report a plan with counts after a run. A live feed would need hooks in the evaluator. It must be readable only by the caller who ran the query, which is the lesson of §4 |
+| Live query analysis | Pushes the running plan, with rows and times per operator, every 50 ms ([`RuntimeParameters.h:133-135`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/src/global/RuntimeParameters.h#L133-L135)) | Partly. spareval can report a plan with counts after a run. A live feed would need hooks in the evaluator. It must be readable only by the caller who ran the query |
 | Materialized views | Stores a SELECT result as its own sorted permutation and rewrites matching queries to it. It is read-only after updates ([docs](https://docs.qlever.dev/materialized-views/)) | Yes. It is close to the cache bundle and ordered-read designs: a derived atom keyed by the graphs it reads and cut when one changes. That is better than QLever's, which goes stale |
 | Text search joined with SPARQL | `ql:contains-word` and `ql:contains-entity` join a word index to triples ([CIKM'17](https://ad-publications.cs.uni-freiburg.de/CIKM_qlever_BB_2017.pdf)) | ikigai-store already has `urn:iki:store:text-index:graph:{graph}`. The idea to take is the join of text hits and triples in one query, scoped per graph, which QLever's own `SERVICE ql:text` fails to do |
 | Spatial joins | A spatial join with its own geometry tests. It joined 1.4B OSM geometries in under 3 h, where they say PostGIS takes weeks ([SIGSPATIAL'25](https://ad-publications.cs.uni-freiburg.de/SIGSPATIAL_spatialjoin_BBK_2025.pdf), the authors' own) | Not for now: no ikigai use asks for geometry |
@@ -359,8 +354,9 @@ approximate upper bound" ([docs: Qleverfile](https://docs.qlever.dev/qleverfile/
     upgrades.
 - **Security reports.** GitHub private vulnerability reporting, acknowledged within a week
   ([`SECURITY.md`](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/SECURITY.md)).
-  Published advisories were not checked. The findings in §4 that look like vulnerabilities in a
-  shared deployment were not reported. See the draft below.
+  Published advisories were not checked. This
+  reading also raised points that belong in a private report first, so they are left out of this
+  document. They do not change the recommendation.
 - **The arm64 Linux kernel issue.** Linux 7.0 and 7.1 before 7.1.9 on arm64 can stall, crash or
   corrupt data in programs that return memory to the kernel
   ([README](https://github.com/ad-freiburg/qlever/blob/3555d43ff6c98ab7e46cc97f4efb57452e8a9c48/README.md#L59-L73)).
@@ -401,11 +397,7 @@ they use today. No name a caller uses says which engine answers.
    need, skip it and take the ideas in §9.
 3. **Should Sparqloscope run against our own Oxigraph stores first?** Recommendation: yes. It
    costs nothing in QLever terms and shows where our own engine stops.
-4. **Should the §4 findings be sent to QLever's maintainers as a private report?** The findings
-   are the unauthenticated `/watch` cancel, redirects that skip the `SERVICE` allow-list, and the
-   token in the log. Recommendation: yes, by a person, through their private reporting. A draft
-   is below. Nothing was sent.
-5. **If adopted, which way of holding it?** Recommendation: a separate process on loopback, never
+4. **If adopted, which way of holding it?** Recommendation: a separate process on loopback, never
    the embedded mode, which would cost us the Rust-only and WebAssembly builds.
 
 ## The trial to propose
@@ -453,13 +445,3 @@ A person approves and runs this. Nothing of it was done here.
 - **Removal.** Stop the server. Delete the index directory, its `previous.*` directories and the
   `.update-triples` file. Remove the package, or delete the binary and the VM. Confirm with `lsof`
   that nothing still holds the port or files. Record the free disk before and after.
-
-## Draft of a private report to QLever (not sent)
-
-> Three findings at commit 3555d43, read from source, not run:
-> (1) `/watch/<queryId>` WebSocket sessions accept `cancel` without any access token, and a
-> client may choose the query id through the `Query-Id` header, so one client can watch or cancel
-> another's queries (`WebSocketSession.cpp:57-59, 118-130`; `Server.cpp:1149-1157`).
-> (2) `SERVICE` checks `service-allowed-iri-prefixes` against the first URL only; redirects are
-> followed without a check (`Service.cpp:171-190`; `HttpClient.cpp:342-395`).
-> (3) The access token is logged in clear text at startup (`Server.cpp:89-90`).
