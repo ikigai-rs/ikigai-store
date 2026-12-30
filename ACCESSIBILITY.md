@@ -29,6 +29,9 @@ conformance claim. Adapted from the
   other errors in `src/endpoints.rs`, `src/budget.rs`, `src/limits.rs`, `src/confine.rs`,
   `src/scope.rs`, `src/service.rs` and `src/depth.rs`, which a host, or a crate that uses this
   one's limits and budget, shows to whoever made the request.
+- **Diagnostic log cleanup warnings** (`src/store.rs`): if the writer cannot list or
+  remove old RocksDB logs, a warning through `log` names the directory or file, gives
+  the operating system error and says the store is open. The host controls presentation.
 - **Three trace notes** (`src/endpoints.rs`, `src/budget.rs`):
   - `WAIT_NOTE`: every evaluation that went through admission adds `wait` to its door's trace
     event, a whole number of milliseconds (rounded up) the evaluation waited for a read slot

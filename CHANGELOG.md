@@ -2,6 +2,9 @@
 
 ## 0.7.3 (unreleased)
 
+- On each successful writable open, keep the three newest rotated RocksDB diagnostic
+  logs and remove older ones, including on the first open after upgrading. These logs
+  hold no dataset data. A cleanup failure produces a warning and leaves the store open.
 - Fix a panic when a store evaluation constructs a deadline on `wasm32-unknown-unknown`.
   WebAssembly evaluations run inline without admission or wait timing, as before.
 - Fix the streamed dump entry point panicking on WebAssembly.

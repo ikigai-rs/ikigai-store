@@ -162,3 +162,66 @@ fn m1_open_cost_by_population() {
         let _ = std::fs::remove_dir_all(&path);
     }
 }
+
+#[test]
+fn repeated_writer_opens_keep_three_rotated_logs() {
+    let path = scratch("log-count");
+    for _ in 0..10 {
+        drop(DurableStore::open(&path).unwrap());
+    }
+    let count = std::fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("LOG.old."))
+        .count();
+    assert_eq!(count, 3);
+    assert!(path.join("LOG").is_file());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn only_a_successful_writer_prunes_old_regular_logs_in_its_directory() {
+    use std::fs;
+    let path = scratch("log-selection");
+    let writer = DurableStore::open(&path).unwrap();
+    // A failed lock attempt can itself rotate LOG. Seed three timestamps newer
+    // than any real rotation, but lexically before "9".
+    let stamps = [8, 9, 10, u64::MAX - 2, u64::MAX - 1, u64::MAX];
+    for stamp in stamps {
+        fs::write(path.join(format!("LOG.old.{stamp}")), "old").unwrap();
+    }
+    let similar = ["LOG.old.", "LOG.old.+1", "LOG.old.1.bak", "otherLOG.old.2"];
+    for name in similar {
+        fs::write(path.join(name), "keep").unwrap();
+    }
+    let subdir = path.join("LOG.old.1");
+    fs::create_dir(&subdir).unwrap();
+    let nested = subdir.join("LOG.old.2");
+    fs::write(&nested, "keep").unwrap();
+    let link = path.join("LOG.old.3");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&nested, &link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&nested, &link).unwrap();
+
+    assert!(DurableStore::open(&path).is_err());
+    drop(Store::open_read_only(&path).unwrap());
+    for stamp in stamps {
+        assert!(path.join(format!("LOG.old.{stamp}")).is_file());
+    }
+    drop(writer);
+    drop(DurableStore::open_shared(&path).unwrap());
+    for stamp in stamps {
+        assert_eq!(
+            path.join(format!("LOG.old.{stamp}")).exists(),
+            stamp >= u64::MAX - 2
+        );
+    }
+    for name in similar {
+        assert_eq!(fs::read_to_string(path.join(name)).unwrap(), "keep");
+    }
+    assert!(subdir.is_dir());
+    assert_eq!(fs::read_to_string(nested).unwrap(), "keep");
+    assert!(link.is_symlink());
+    fs::remove_dir_all(path).unwrap();
+}
