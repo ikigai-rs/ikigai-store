@@ -355,6 +355,9 @@ impl DurableStore {
     /// Open the durable dataset at `path`, taking the write lock for the life of this
     /// process (model A — see `docs/design/handle-model.md`).
     ///
+    /// After opening, the writer keeps the three newest rotated RocksDB diagnostic
+    /// logs (`LOG.old.<timestamp>`). Cleanup failures are logged as warnings.
+    ///
     /// The directory is created if it does not exist. **The refusal when it is already
     /// held is loud and legible**: [`Error::Unavailable`] naming the path and what to
     /// look for, rather than RocksDB's internal lock string surfacing raw. The error is
@@ -2058,15 +2061,9 @@ enum DatasetOpen {
     Open(StorageError),
 }
 
-/// The crate's one ambient filesystem reach: create the dataset directory, then open
-/// THAT directory as the RocksDB dataset.
-///
-/// Confined by construction, not by a convention at its call sites: the directory it
-/// creates is the directory it opens, in the same body, so no caller can use it to make
-/// a directory that does not become the dataset, and it touches nothing else. The path is
-/// the one a HOST passed to [`DurableStore::open`] (and the `open_shared*` forms, which
-/// call it); no endpoint opens a store, and no request names a path. ⚠ The dataset's own
-/// files are then read and written by RocksDB, in C++, which no lint sees.
+/// Create and open the host's dataset directory. Only after taking the write lock
+/// may we prune rotated diagnostics in that same directory. No endpoint opens a
+/// store or supplies a path.
 ///
 /// ★ **RocksDB is opened at the directory's CANONICAL path, never the spelling it was given**
 /// (ledger #3431). One writer per directory holds across processes by a POSIX advisory lock
@@ -2084,7 +2081,45 @@ enum DatasetOpen {
 fn create_and_open_dataset(path: &Path) -> std::result::Result<Store, DatasetOpen> {
     std::fs::create_dir_all(path).map_err(DatasetOpen::Create)?;
     let canonical = std::fs::canonicalize(path).map_err(DatasetOpen::Create)?;
-    Store::open(canonical).map_err(DatasetOpen::Open)
+    let store = Store::open(&canonical).map_err(DatasetOpen::Open)?;
+    if let Err(error) = prune_old_logs(&canonical) {
+        log::warn!(
+            "Could not list old RocksDB logs in {canonical:?} ({error}). The store is open."
+        );
+    }
+    Ok(store)
+}
+
+#[cfg(all(feature = "persistent", not(target_family = "wasm")))]
+#[allow(clippy::disallowed_methods)] // ambient: fs: list only the open dataset directory and remove only its rotated RocksDB diagnostics
+fn prune_old_logs(directory: &Path) -> std::io::Result<()> {
+    // Keep enough history to compare recent starts even for a store opened on demand.
+    const KEEP: usize = 3;
+    let mut logs = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix("LOG.old.")) else {
+            continue;
+        };
+        // RocksDB prints an unsigned decimal timestamp. Parsing alone accepts a leading +.
+        if !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(timestamp) = suffix.parse::<u64>() {
+            // DirEntry::file_type does not follow symlinks.
+            if entry.file_type()?.is_file() {
+                logs.push((timestamp, entry.path()));
+            }
+        }
+    }
+    logs.sort_unstable_by_key(|&(timestamp, _)| std::cmp::Reverse(timestamp));
+    for (_, path) in logs.into_iter().skip(KEEP) {
+        if let Err(error) = std::fs::remove_file(&path) {
+            log::warn!("Could not remove old RocksDB log {path:?} ({error}). The store is open.");
+        }
+    }
+    Ok(())
 }
 
 /// Whether a RocksDB error string is the one-writer-per-directory refusal.

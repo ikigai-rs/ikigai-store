@@ -415,7 +415,7 @@ default = []
 # copy included. That is what makes the `space_with_store` composition work (one `Store`
 # type either way) and it means "off by default" is a property of the build, not of this
 # crate.
-persistent = ["oxigraph/rocksdb"]
+persistent = ["oxigraph/rocksdb", "dep:log"]
 # ⚠ NOT a feature for this crate's own use — a GATE, and the only one that can see the
 # break that shipped as 0.2.2. `oxrdf`'s `Term` grows a fourth variant under `rdf-12`, so
 # a match on `Term` that is exhaustive in THIS crate's graph is non-exhaustive in a
@@ -453,6 +453,7 @@ http-client = ["oxigraph/http-client"]
 text-index = ["dep:tantivy"]
 
 [dependencies]
+log = { version = "0.4", optional = true }
 async-trait = "0.1"
 # 0.1.93 is the TRUE minimum and it is `Capability::principal` that sets it: the overdue
 # cap counts each caller's share by its principal (`budget::Caller`, ledger #1002), and

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On each successful writable open, keep the three newest rotated RocksDB diagnostic
+  logs and remove older ones, including on the first open after upgrading. These logs
+  hold no dataset data. A cleanup failure produces a warning and leaves the store open.
 - Add derived graph views (ledger #5109). `urn:iki:store:view-select` takes `graph=`,
   `predicates=` (the predicate IRIs the view holds) and an optional `member="P V"` (only
   subjects holding `<s> <P> <V>`; `P` counts as listed), and answers a SPARQL SELECT or ASK
@@ -26,7 +29,7 @@ view definitions live in memory, and a restart starts with none, as it starts wi
 empty. A consumer reading through `urn:iki:store:graph-select` is unaffected until it moves to
 the view door.
 
-## 0.7.3 (unreleased)
+## 0.7.3
 
 - Fix a panic when a store evaluation constructs a deadline on `wasm32-unknown-unknown`.
   WebAssembly evaluations run inline without admission or wait timing, as before.
