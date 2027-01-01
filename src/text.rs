@@ -14,11 +14,15 @@
 //! - **Derived, never the only copy of anything.** On open, a missing index, another format, a
 //!   different enrollment or a missing clean-close marker marks the graph stale and rebuilds it.
 //!   A stale or building graph answers "no index", so a caller falls back to the scan.
+//! - **Writers open on demand.** The store commits and closes idle writers on the timer
+//!   and reclaims the least recently used idle writer when all slots are occupied.
 //! - **Commits on a one-second timer**, and before any search that finds a write since the
 //!   last commit, so an answer never misses a committed write.
 //!
 //! ⚠ Nothing tantivy-specific leaks into the names or the faces: another index (files,
 //! documents, vectors) can serve the same contract.
+
+mod writers;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -84,17 +88,45 @@ const META: &str = "ikigai-text-index.json";
 /// ★ Nothing is enrolled by default. A prefix pattern never enrolls a graph whose IRI ends in
 /// `:deleted` (a graveyard) or `:session` (session summaries, which have their own grant): such
 /// a graph is indexed only if named exactly.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextEnrollment {
     exact: Vec<String>,
     prefixes: Vec<String>,
     predicates: BTreeMap<String, f32>,
+    writer_limit: usize,
+    writer_idle: Duration,
+}
+
+impl Default for TextEnrollment {
+    fn default() -> Self {
+        Self {
+            exact: Vec::new(),
+            prefixes: Vec::new(),
+            predicates: BTreeMap::new(),
+            writer_limit: 8,
+            writer_idle: Duration::from_secs(5),
+        }
+    }
 }
 
 impl TextEnrollment {
     /// Nothing enrolled.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Limit open text writers per store (default 8, minimum 1). Writes
+    /// wait if every slot is in use. Zero selects the minimum.
+    pub fn writer_limit(mut self, limit: usize) -> Self {
+        self.writer_limit = limit.max(1);
+        self
+    }
+
+    /// Close writers after this much inactivity (default 5 seconds).
+    /// The once-per-second commit timer checks for idle writers.
+    pub fn writer_idle(mut self, idle: Duration) -> Self {
+        self.writer_idle = idle;
+        self
     }
 
     /// Enroll one named graph.
@@ -251,7 +283,6 @@ fn schema() -> (Schema, Fields) {
 struct GraphIndex {
     graph: String,
     index: Index,
-    writer: Mutex<IndexWriter>,
     reader: IndexReader,
     state: Mutex<IndexState>,
     /// Documents added or deleted since the last commit.
@@ -269,6 +300,7 @@ pub struct TextIndexes {
     fields: Fields,
     schema: Schema,
     graphs: Mutex<HashMap<String, Arc<GraphIndex>>>,
+    writers: writers::Writers,
     me: Weak<TextIndexes>,
     /// Builds that will add one document too many, to test the repair of a miscount.
     #[cfg(test)]
@@ -325,6 +357,7 @@ impl TextIndexes {
             fields,
             schema,
             graphs: Mutex::new(HashMap::new()),
+            writers: writers::Writers::default(),
             me: me.clone(),
             #[cfg(test)]
             faults: AtomicUsize::new(0),
@@ -373,7 +406,6 @@ impl TextIndexes {
             None => (Index::create_in_ram(self.schema.clone()), false),
             Some(dir) => self.open_dir(dir)?,
         };
-        let writer = index.writer_with_num_threads(1, WRITER_BYTES).map_err(ix)?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -382,17 +414,13 @@ impl TextIndexes {
         // ★ A clean, current index must also hold one document per enrolled literal the store
         // holds: an index that drifted (one a build raced, ledger #4448) is rebuilt, not
         // trusted forever.
-        let current = current && {
-            let held = reader.searcher().num_docs();
-            match self.literals_in(graph) {
-                Ok(n) => u64::try_from(n).is_ok_and(|n| n == held),
-                Err(_) => false,
-            }
-        };
+        // A new empty reader already answers an empty graph. Stop at the
+        // first enrolled literal in that case, leaving the full scan to fill.
+        let held = reader.searcher().num_docs();
+        let current = (current || held == 0) && self.matches_count(graph, held).unwrap_or(false);
         let g = Arc::new(GraphIndex {
             graph: graph.to_string(),
             index,
-            writer: Mutex::new(writer),
             reader,
             state: Mutex::new(if current {
                 IndexState::Ready
@@ -403,9 +431,11 @@ impl TextIndexes {
             generation: AtomicU64::new(0),
             dir,
         });
+        // Keep the dirty marker for the whole session, even when no writer
+        // is open: a crash can precede apply() after a same-size RDF update.
+        self.write_meta(&g, false)?;
         graphs.insert(graph.to_string(), Arc::clone(&g));
         drop(graphs);
-        self.write_meta(&g, false);
         if !current {
             self.spawn_rebuild(Arc::clone(&g));
         }
@@ -440,7 +470,7 @@ impl TextIndexes {
     }
 
     #[allow(clippy::disallowed_methods)] // ambient: fs: only the text-index subdirectory of the store's own directory
-    fn write_meta(&self, g: &GraphIndex, clean: bool) {
+    fn write_meta(&self, g: &GraphIndex, clean: bool) -> Result<(), String> {
         if let Some(dir) = &g.dir {
             let meta = serde_json::json!({
                 "format": TEXT_INDEX_FORMAT,
@@ -448,8 +478,9 @@ impl TextIndexes {
                 "graph": g.graph,
                 "clean": clean,
             });
-            let _ = std::fs::write(dir.join(META), meta.to_string());
+            std::fs::write(dir.join(META), meta.to_string()).map_err(ix)?;
         }
+        Ok(())
     }
 
     fn spawn_rebuild(&self, g: Arc<GraphIndex>) {
@@ -484,24 +515,27 @@ impl TextIndexes {
             .ok();
     }
 
-    /// How many documents `graph`'s index should hold: its enrolled literals in the store.
-    fn literals_in(&self, graph: &str) -> Result<usize, String> {
+    /// Does the reader hold one document per enrolled literal?
+    fn matches_count(&self, graph: &str, expected: u64) -> Result<bool, String> {
         let graph = NamedNode::new(graph).map_err(ix)?;
         let mut n = 0;
         for quad in self
             .store
             .quads_for_pattern(None, None, None, Some(graph.as_ref().into()))
         {
-            if self.key(&quad.map_err(ix)?).is_some() {
+            if self.indexes_literal(&quad.map_err(ix)?) {
                 n += 1;
+                if n > expected {
+                    return Ok(false);
+                }
             }
         }
-        Ok(n)
+        Ok(n == expected)
     }
 
     /// Rebuild one graph's index from the store's quads, now, until no write raced it and the
     /// committed index holds exactly the documents the build added.
-    fn rebuild(&self, g: &GraphIndex) -> Result<usize, String> {
+    fn rebuild(&self, g: &Arc<GraphIndex>) -> Result<usize, String> {
         let mut miscounts = 0;
         loop {
             {
@@ -544,9 +578,10 @@ impl TextIndexes {
         }
     }
 
-    fn fill(&self, g: &GraphIndex) -> Result<usize, String> {
+    fn fill(&self, g: &Arc<GraphIndex>) -> Result<usize, String> {
         let graph = NamedNode::new(g.graph.as_str()).map_err(ix)?;
-        let mut writer = g.writer.lock().expect("text index writer");
+        let mut lease = self.writer(g)?;
+        let writer = lease.writer();
         // ★ Drop what the writer holds uncommitted first (ledger #4448): tantivy's
         // `delete_all_documents` clears only committed segments, so a document a scoped write
         // had added but no commit had made searchable survived it, and this build added the
@@ -573,9 +608,14 @@ impl TextIndexes {
             writer.add_document(doc).map_err(ix)?;
         }
         writer.commit().map_err(ix)?;
-        g.pending.store(0, Ordering::SeqCst);
         g.reader.reload().map_err(ix)?;
+        g.pending.store(0, Ordering::SeqCst);
         Ok(n)
+    }
+
+    fn indexes_literal(&self, quad: &Quad) -> bool {
+        matches!(quad.object, Term::Literal(_))
+            && self.enrollment.weight(quad.predicate.as_str()).is_some()
     }
 
     fn key(&self, quad: &Quad) -> Option<String> {
@@ -609,33 +649,36 @@ impl TextIndexes {
         let Ok(Some(g)) = self.index_for(graph) else {
             return;
         };
+        if !removed.iter().chain(added).any(|q| self.indexes_literal(q)) {
+            return;
+        }
         let mut changed = 0;
-        {
-            let writer = g.writer.lock().expect("text index writer");
-            for quad in removed {
-                if let Some(key) = self.key(quad) {
-                    writer.delete_term(IxTerm::from_field_text(self.fields.key, &key));
-                    changed += 1;
-                }
-            }
-            for quad in added {
-                if let (Some(key), Some(doc)) = (self.key(quad), self.document(quad)) {
-                    // Re-adding a quad replaces its document under the same key.
-                    writer.delete_term(IxTerm::from_field_text(self.fields.key, &key));
-                    if writer.add_document(doc).is_err() {
-                        self.mark_stale(&g);
-                        return;
-                    }
-                    changed += 1;
-                }
-            }
-            // Counted under the writer's lock, so no build or commit can run between the
-            // documents and their count (ledger #4448).
-            if changed > 0 {
-                g.generation.fetch_add(1, Ordering::SeqCst);
-                g.pending.fetch_add(changed, Ordering::SeqCst);
+        let Ok(mut lease) = self.writer(&g) else {
+            self.mark_stale(&g);
+            return;
+        };
+        let writer = lease.writer();
+        for quad in removed {
+            if let Some(key) = self.key(quad) {
+                writer.delete_term(IxTerm::from_field_text(self.fields.key, &key));
+                changed += 1;
             }
         }
+        for quad in added {
+            if let (Some(key), Some(doc)) = (self.key(quad), self.document(quad)) {
+                // Re-adding a quad replaces its document under the same key.
+                writer.delete_term(IxTerm::from_field_text(self.fields.key, &key));
+                if writer.add_document(doc).is_err() {
+                    self.mark_stale(&g);
+                    return;
+                }
+                changed += 1;
+            }
+        }
+        // Keep the lease through the count so no build or commit can run
+        // between the documents and their count (ledger #4448).
+        g.generation.fetch_add(1, Ordering::SeqCst);
+        g.pending.fetch_add(changed, Ordering::SeqCst);
     }
 
     fn mark_stale(&self, g: &Arc<GraphIndex>) {
@@ -668,32 +711,14 @@ impl TextIndexes {
         }
     }
 
-    fn commit(&self, g: &GraphIndex) -> Result<(), String> {
+    fn commit(&self, g: &Arc<GraphIndex>) -> Result<(), String> {
         if g.pending.load(Ordering::SeqCst) == 0 {
             return Ok(());
         }
-        let mut writer = g.writer.lock().expect("text index writer");
-        // ★ `pending` falls only once what it counts is searchable (ledger #4448): zeroed
-        // before the commit, a status read in between said `pending: 0` beside the count
-        // before the commit, which a caller waiting for `pending: 0` took as settled.
-        let pending = g.pending.load(Ordering::SeqCst);
-        writer.commit().map_err(ix)?;
-        g.reader.reload().map_err(ix)?;
-        g.pending.fetch_sub(pending, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn commit_all(&self) {
-        let open: Vec<Arc<GraphIndex>> = self
-            .graphs
-            .lock()
-            .expect("text index map")
-            .values()
-            .cloned()
-            .collect();
-        for g in open {
-            let _ = self.commit(&g);
+        if let Some(mut lease) = self.checkout(g, false)? {
+            g.commit(lease.writer())?;
         }
+        Ok(())
     }
 
     /// Rebuild `graph`'s index now. `None` if it is not enrolled.
@@ -725,16 +750,16 @@ impl TextIndexes {
         let Some(g) = self.index_for(graph)? else {
             return Ok(None);
         };
+        let mut lease = self.writer(&g)?;
+        let writer = lease.writer();
         g.pending.fetch_add(1, Ordering::SeqCst);
-        self.commit(&g)?;
-        let mut writer = g.writer.lock().expect("text index writer");
+        g.commit(writer)?;
         let ids = g.index.searchable_segment_ids().map_err(ix)?;
         let merged = ids.len();
         if !ids.is_empty() {
             writer.merge(&ids).wait().map_err(ix)?;
         }
         writer.garbage_collect_files().wait().map_err(ix)?;
-        drop(writer);
         g.reader.reload().map_err(ix)?;
         Ok(Some(merged))
     }
@@ -912,6 +937,19 @@ impl TextIndexes {
     }
 }
 
+impl GraphIndex {
+    fn commit(&self, writer: &mut IndexWriter) -> Result<(), String> {
+        // The lease excludes writes and rebuilds. Keep pending nonzero until
+        // the reader sees the commit, including during eviction (ledger #4448).
+        if self.pending.load(Ordering::SeqCst) != 0 {
+            writer.commit().map_err(ix)?;
+            self.reader.reload().map_err(ix)?;
+            self.pending.store(0, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
 impl Drop for TextIndexes {
     fn drop(&mut self) {
         let open: Vec<Arc<GraphIndex>> = self
@@ -922,7 +960,7 @@ impl Drop for TextIndexes {
         for g in open {
             let clean = *g.state.lock().expect("text index state") == IndexState::Ready
                 && self.commit(&g).is_ok();
-            self.write_meta(&g, clean);
+            let _ = self.write_meta(&g, clean);
         }
     }
 }
@@ -963,7 +1001,7 @@ fn spawn_commit_timer(indexes: Weak<TextIndexes>) {
         .spawn(move || loop {
             std::thread::sleep(COMMIT_INTERVAL);
             match indexes.upgrade() {
-                Some(i) => i.commit_all(),
+                Some(i) => i.maintain_writers(),
                 None => return,
             }
         })
@@ -1066,6 +1104,220 @@ mod tests {
                 "the retry held the indexes"
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn small_pool(limit: usize, idle: Duration) -> Arc<TextIndexes> {
+        TextIndexes::open(
+            Arc::new(Store::new().unwrap()),
+            None,
+            TextEnrollment::new()
+                .graphs_starting_with("urn:g:")
+                .predicate(TITLE)
+                .writer_limit(limit)
+                .writer_idle(idle),
+        )
+        .unwrap()
+    }
+
+    fn insert(indexes: &TextIndexes, graph: &str, word: &str) {
+        let quad = Quad::new(
+            NamedNode::new(format!("urn:item:{word}")).unwrap(),
+            NamedNode::new(TITLE).unwrap(),
+            Literal::new_simple_literal(word),
+            NamedNode::new(graph).unwrap(),
+        );
+        indexes.store.insert(&quad).unwrap();
+        indexes.apply(graph, &[], &[quad]);
+    }
+
+    fn hits(indexes: &TextIndexes, graph: &str, word: &str) -> usize {
+        indexes
+            .search(
+                &[NamedNode::new(graph).unwrap()],
+                &TextQuery {
+                    words: Some(word.into()),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn writers_are_bounded_and_expire_without_more_traffic() {
+        let indexes = small_pool(3, Duration::from_millis(50));
+        let graphs: Vec<_> = (0..32).map(|i| format!("urn:g:{i}")).collect();
+        for graph in &graphs {
+            assert_eq!(hits(&indexes, graph, "hello"), 0);
+        }
+        assert_eq!(indexes.writers.peak(), 0);
+        for graph in &graphs {
+            insert(&indexes, graph, "hello");
+        }
+        assert_eq!(indexes.writers.peak(), 3);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while indexes.writers.count() > 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for graph in &graphs {
+            assert_eq!(hits(&indexes, graph, "hello"), 1);
+        }
+        assert_eq!(indexes.writers.count(), 0);
+    }
+
+    #[test]
+    fn a_write_reopens_the_least_recently_used_writer_and_keeps_its_documents() {
+        let indexes = small_pool(2, Duration::from_secs(60));
+        let [a, b, c] = ["urn:g:a", "urn:g:b", "urn:g:c"];
+        for graph in [a, b, c] {
+            indexes.status(graph).unwrap();
+        }
+        insert(&indexes, a, "first");
+        insert(&indexes, b, "second");
+        insert(&indexes, a, "third");
+        insert(&indexes, c, "fourth");
+        let b_index = indexes.index_for(b).unwrap().unwrap();
+        assert!(indexes.checkout(&b_index, false).unwrap().is_none());
+        assert_eq!(hits(&indexes, b, "second"), 1);
+        insert(&indexes, b, "fifth");
+        assert_eq!(hits(&indexes, b, "fifth"), 1);
+        assert_eq!(hits(&indexes, b, "second"), 1);
+        assert_eq!(hits(&indexes, a, "third"), 1);
+    }
+
+    #[test]
+    fn a_write_waits_for_a_busy_slot() {
+        let indexes = small_pool(1, Duration::from_secs(60));
+        let a = indexes.index_for("urn:g:a").unwrap().unwrap();
+        indexes.status("urn:g:b").unwrap();
+        let lease = indexes.writer(&a).unwrap();
+        std::thread::scope(|scope| {
+            let (send, recv) = std::sync::mpsc::channel();
+            let indexes = &indexes;
+            scope.spawn(move || {
+                insert(indexes, "urn:g:b", "waiting");
+                send.send(()).unwrap();
+            });
+            assert_eq!(
+                recv.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            assert_eq!(indexes.writers.count(), 1);
+            drop(lease);
+            recv.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        assert_eq!(hits(&indexes, "urn:g:b", "waiting"), 1);
+    }
+
+    /// Replace a literal without changing the count. Counting documents on
+    /// reopen cannot detect this crash, so the dirty marker must survive eviction.
+    #[cfg(feature = "persistent")]
+    #[test]
+    fn crash_after_rdf_commit_with_an_evicted_writer() {
+        const CHILD: &str = "IKIGAI_TEXT_CRASH_CHILD";
+        let open = |dir: &PathBuf| {
+            TextIndexes::open(
+                Arc::new(Store::open(dir).unwrap()),
+                Some(dir.join("text-index")),
+                TextEnrollment::new()
+                    .graphs_starting_with("urn:example:ledger:")
+                    .predicate(TITLE)
+                    .writer_limit(1),
+            )
+            .unwrap()
+        };
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let indexes = open(&PathBuf::from(dir));
+            let graph = indexes.index_for(GRAPH).unwrap().unwrap();
+            assert_eq!(hits(&indexes, GRAPH, "before"), 1);
+            assert_eq!(indexes.writers.peak(), 0, "clean restart and search");
+            indexes.rebuild_now(GRAPH).unwrap();
+            indexes.rebuild_now("urn:example:ledger:other").unwrap();
+            assert!(indexes.checkout(&graph, false).unwrap().is_none());
+            assert_eq!(hits(&indexes, GRAPH, "before"), 1);
+            let old = indexes.store.iter().next().unwrap().unwrap();
+            let new = Quad {
+                object: Literal::new_simple_literal("after").into(),
+                ..old.clone()
+            };
+            let mut tx = indexes.store.start_transaction().unwrap();
+            tx.remove(&old);
+            tx.insert(&new);
+            tx.commit().unwrap();
+            // Stop before apply, without running the clean-shutdown destructors.
+            std::process::exit(73);
+        }
+        let dir = std::env::temp_dir().join(format!("text-crash-{}", std::process::id()));
+        {
+            let indexes = open(&dir);
+            indexes.status(GRAPH).unwrap();
+            insert(&indexes, GRAPH, "before");
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "text::tests::crash_after_rdf_commit_with_an_evicted_writer",
+            ])
+            .env(CHILD, &dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        let indexes = open(&dir);
+        assert!(ready_with(&indexes, 1));
+        assert_eq!(hits(&indexes, GRAPH, "after"), 1);
+        assert_eq!(hits(&indexes, GRAPH, "before"), 0);
+        drop(indexes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Run twice with the same fresh directory. The first run seeds the store.
+    /// Sample RSS and thread count during the pause in the second run.
+    #[cfg(feature = "persistent")]
+    #[test]
+    #[ignore = "manual measurement of a clean restart with many graphs"]
+    fn measure_text_restart() {
+        let root = PathBuf::from(std::env::var_os("TEXT_STORE").unwrap());
+        let graphs: usize = std::env::var("TEXT_GRAPHS").unwrap().parse().unwrap();
+        let seed = !root.exists();
+        let store = Arc::new(Store::open(&root).unwrap());
+        let indexes = TextIndexes::open(
+            store.clone(),
+            Some(root.join("text-index")),
+            TextEnrollment::new()
+                .graphs_starting_with("urn:g:")
+                .predicate(TITLE),
+        )
+        .unwrap();
+        for i in 0..graphs {
+            let graph = NamedNode::new(format!("urn:g:{i}")).unwrap();
+            if seed {
+                store
+                    .extend((0..835).map(|j| {
+                        Quad::new(
+                            NamedNode::new(format!("urn:item:{j}")).unwrap(),
+                            NamedNode::new(TITLE).unwrap(),
+                            Literal::new_simple_literal(format!("Title {j}")),
+                            graph.clone(),
+                        )
+                    }))
+                    .unwrap();
+            }
+            let g = indexes.index_for(graph.as_str()).unwrap().unwrap();
+            if seed {
+                while *g.state.lock().unwrap() != IndexState::Ready {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            assert_eq!(*g.state.lock().unwrap(), IndexState::Ready);
+            assert_eq!(g.reader.searcher().num_docs(), 835);
+        }
+        if !seed {
+            assert_eq!(indexes.writers.peak(), 0);
+            println!("ready {}", std::process::id());
+            std::thread::sleep(Duration::from_secs(10));
         }
     }
 }

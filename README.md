@@ -96,6 +96,20 @@ the spaces bound over it (`DurableStore::spaces_bound`):
 That is still a property of the kernel and the reason to prefer one kernel per process
 where you can.
 
+## Upgrade from older versions
+
+If you use the `text-index` feature, keep your existing enrollment and index
+directory. No migration or manual rebuild is needed. A clean restart opens
+current indexes for reading without starting writers. Missing or stale indexes
+still rebuild from the RDF store in the background.
+
+Each store opens up to eight text writers by default. A writer closes after
+five idle seconds, checked once a second. At the limit, a write commits and
+closes the least recently used idle writer or waits if all writers are busy.
+Searches still commit pending changes before reading. To change either setting,
+call `writer_limit` (minimum one) or `writer_idle` on your `TextEnrollment`
+before passing it to `DurableStore::with_text_index`.
+
 ## What it binds
 
 | resource | verb | what it does | capability |
