@@ -10,8 +10,9 @@ derives from a 4.3 MB Zotero export; materializing a whole relational database i
 roadmap. A store that survives a restart is the difference between those being viable and
 being a warm-up cost.
 
-> **Upgrade to 0.7.3:** Update `ikigai-store` to `0.7.3` to fix a panic during
-> WebAssembly store evaluations. No data migration or API changes are required.
+> **Upgrade to 0.7.4:** Update `ikigai-store` to `0.7.4` to open text index writers only
+> when needed and to remove old RocksDB diagnostic logs. It includes the 0.7.3 fix for a
+> panic during WebAssembly store evaluations. No data migration or API changes are required.
 
 > **Unreleased upgrade to 0.7.0:** Move to `ikigai-core = "0.5.0"` with
 > `ikigai-store = "0.7.0"`: public APIs carry core types, so this is a minor
