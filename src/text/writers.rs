@@ -2,7 +2,7 @@
 //! The pool lock protects checkout only. Indexing, committing and joining
 //! Tantivy's threads all run outside it.
 
-use super::{ix, GraphIndex, TextIndexes, WRITER_BYTES};
+use super::{ix, GraphIndex, TextIndexes, MERGE_SEGMENT_THRESHOLD, WRITER_BYTES};
 use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -12,6 +12,7 @@ use tantivy::IndexWriter;
 pub(super) struct Writers {
     pool: Mutex<Pool>,
     available: Condvar,
+    maintenance: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[derive(Default)]
@@ -59,6 +60,11 @@ impl Drop for Lease<'_> {
             });
         }
         writers.available.notify_all();
+        if pool.busy.len() + pool.idle.len() >= self.owner.enrollment.writer_limit {
+            let (flag, changed) = &*writers.maintenance;
+            *flag.lock().expect("text maintenance") = true;
+            changed.notify_one();
+        }
     }
 }
 
@@ -67,14 +73,27 @@ impl Lease<'_> {
         self.writer.as_mut().expect("open text writer")
     }
 
+    #[cfg(test)]
+    pub(super) fn wait_for_merges(mut self) {
+        self.writer.take().unwrap().wait_merging_threads().unwrap();
+    }
+
     pub(super) fn close(mut self) {
         let mut writer = self.writer.take().expect("open text writer");
         // The RDF transaction is already durable. On an I/O failure, never
         // serve the old reader as current or leave a slot pinned forever.
         let committed = self.graph.commit(&mut writer);
-        let joined = writer.wait_merging_threads();
-        if committed.is_err() || joined.is_err() {
+        // Dropping the writer cancels unfinished merges without joining them.
+        drop(writer);
+        if committed.is_err() {
             self.owner.mark_stale(&self.graph);
+        } else if self
+            .graph
+            .index
+            .searchable_segment_ids()
+            .is_ok_and(|ids| ids.len() > MERGE_SEGMENT_THRESHOLD)
+        {
+            self.owner.queue_compaction(Arc::clone(&self.graph));
         }
     }
 }
@@ -179,9 +198,6 @@ impl TextIndexes {
                             .writer_with_num_threads(1, WRITER_BYTES)
                             .map_err(ix)?,
                     );
-                    lease
-                        .writer()
-                        .set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
                     return Ok(Some(lease));
                 }
                 if let Some((i, _)) = pool
@@ -213,13 +229,23 @@ impl TextIndexes {
         }
     }
 
+    pub(super) fn maintenance_signal(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.writers.maintenance)
+    }
+
     pub(super) fn maintain_writers(&self) {
         let mut pool = self.writers.pool.lock().expect("text writers");
-        while let Some(i) = pool
-            .idle
-            .iter()
-            .position(|w| w.last_write.elapsed() >= self.enrollment.writer_idle)
-        {
+        while let Some(i) = if pool.busy.len() + pool.idle.len() >= self.enrollment.writer_limit {
+            pool.idle
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, w)| w.last_write)
+                .map(|(i, _)| i)
+        } else {
+            pool.idle
+                .iter()
+                .position(|w| w.last_write.elapsed() >= self.enrollment.writer_idle)
+        } {
             let expired = self.take_idle(&mut pool, i);
             drop(pool);
             expired.close();
@@ -235,6 +261,13 @@ impl TextIndexes {
 
 #[cfg(test)]
 impl Writers {
+    pub(super) fn wait_for_free_place(&self, limit: usize) {
+        let mut pool = self.pool.lock().unwrap();
+        while pool.busy.len() + pool.idle.len() >= limit {
+            pool = self.available.wait(pool).unwrap();
+        }
+    }
+
     pub(super) fn waiting(&self) -> (usize, usize) {
         let pool = self.pool.lock().unwrap();
         (pool.waiting_writes, pool.waiting_backgrounds)

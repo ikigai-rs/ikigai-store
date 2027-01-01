@@ -22,6 +22,8 @@
 //! ⚠ Nothing tantivy-specific leaks into the names or the faces: another index (files,
 //! documents, vectors) can serve the same contract.
 
+#[cfg(test)]
+mod merge_tests;
 mod writers;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -79,6 +81,8 @@ pub const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The smallest writer budget tantivy accepts, per graph.
 const WRITER_BYTES: usize = 15_000_000;
+// Closed graphs above this threshold are merged by the bounded background queue.
+const MERGE_SEGMENT_THRESHOLD: usize = 16;
 
 /// The meta file beside each graph's index.
 const META: &str = "ikigai-text-index.json";
@@ -287,6 +291,7 @@ struct GraphIndex {
     state: Mutex<IndexState>,
     /// Set only while holding state; lets reads use the current index during compaction.
     compacting: AtomicBool,
+    compact_queued: AtomicBool,
     /// Documents added or deleted since the last commit.
     pending: AtomicUsize,
     /// Bumped by every change, so a rebuild that raced a write knows to run again.
@@ -320,7 +325,7 @@ struct RebuildQueue {
 
 #[derive(Default)]
 struct RebuildQueueState {
-    jobs: VecDeque<(Weak<GraphIndex>, Instant, Duration)>,
+    jobs: VecDeque<(Weak<GraphIndex>, Instant, Duration, bool)>,
     workers: usize,
 }
 
@@ -448,6 +453,7 @@ impl TextIndexes {
                 IndexState::Stale
             }),
             compacting: AtomicBool::new(false),
+            compact_queued: AtomicBool::new(false),
             pending: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             dir,
@@ -510,11 +516,26 @@ impl TextIndexes {
 
     /// Queue rebuilds without holding the store alive while they wait.
     fn spawn_rebuild_after(&self, g: Arc<GraphIndex>, wait: Duration) {
+        self.queue_job(g, wait, false);
+    }
+
+    fn queue_compaction(&self, g: Arc<GraphIndex>) {
+        // Serialize the flag with the worker's final segment check, so a close
+        // racing that check cannot leave a graph over the threshold unqueued.
+        let state = self.rebuilds.state.lock().expect("text rebuild queue");
+        let already_queued = g.compact_queued.swap(true, Ordering::SeqCst);
+        drop(state);
+        if !already_queued {
+            self.queue_job(g, Duration::ZERO, true);
+        }
+    }
+
+    fn queue_job(&self, g: Arc<GraphIndex>, wait: Duration, compact: bool) {
         let queue = &self.rebuilds;
         let mut state = queue.state.lock().expect("text rebuild queue");
         state
             .jobs
-            .push_back((Arc::downgrade(&g), Instant::now() + wait, wait));
+            .push_back((Arc::downgrade(&g), Instant::now() + wait, wait, compact));
         if state.workers < self.enrollment.writer_limit - 1 {
             state.workers += 1;
             let queue = Arc::clone(queue);
@@ -529,10 +550,10 @@ impl TextIndexes {
                             return;
                         }
                         let now = Instant::now();
-                        if let Some(i) = state.jobs.iter().position(|(_, at, _)| *at <= now) {
+                        if let Some(i) = state.jobs.iter().position(|(_, at, _, _)| *at <= now) {
                             break state.jobs.remove(i).expect("queued rebuild");
                         }
-                        let next = state.jobs.iter().map(|(_, at, _)| *at).min().unwrap();
+                        let next = state.jobs.iter().map(|(_, at, _, _)| *at).min().unwrap();
                         (state, _) = queue
                             .changed
                             .wait_timeout(
@@ -543,11 +564,33 @@ impl TextIndexes {
                             .expect("text rebuild queue");
                     };
                     drop(state);
-                    let (graph, _, wait) = job;
+                    let (graph, _, wait, compact) = job;
                     let (Some(me), Some(g)) = (owner.upgrade(), graph.upgrade()) else {
                         continue;
                     };
-                    if *g.state.lock().expect("text index state") == IndexState::Stale
+                    if compact {
+                        me.merge_in_background(&g);
+                        let mut state = queue.state.lock().expect("text rebuild queue");
+                        if g.index
+                            .searchable_segment_ids()
+                            .is_ok_and(|ids| ids.len() > MERGE_SEGMENT_THRESHOLD)
+                        {
+                            let retry = if wait.is_zero() {
+                                Duration::from_millis(25)
+                            } else {
+                                (wait * 2).min(Duration::from_secs(1))
+                            };
+                            state.jobs.push_back((
+                                Arc::downgrade(&g),
+                                Instant::now() + retry,
+                                retry,
+                                true,
+                            ));
+                        } else {
+                            g.compact_queued.store(false, Ordering::SeqCst);
+                        }
+                        queue.changed.notify_all();
+                    } else if *g.state.lock().expect("text index state") == IndexState::Stale
                         && me.rebuild(&g).is_err()
                     {
                         me.spawn_rebuild_after(g, (wait * 2).clamp(RETRY_FIRST, RETRY_LONGEST));
@@ -559,6 +602,29 @@ impl TextIndexes {
             }
         }
         queue.changed.notify_all();
+    }
+
+    // Start the merge while holding a build place, then return the writer to
+    // the pool before waiting. Writes can use it during the merge, and an
+    // eviction can cancel the merge without waiting for it.
+    fn merge_in_background(&self, g: &Arc<GraphIndex>) {
+        let Ok(mut lease) = self.background_writer(g) else {
+            return;
+        };
+        if g.commit(lease.writer()).is_err() {
+            drop(lease);
+            self.mark_stale(g);
+            return;
+        }
+        let Ok(ids) = g.index.searchable_segment_ids() else {
+            return;
+        };
+        if ids.len() <= MERGE_SEGMENT_THRESHOLD {
+            return;
+        }
+        let merge = lease.writer().merge(&ids);
+        drop(lease);
+        let _ = merge.wait();
     }
 
     /// Does the reader hold one document per enrolled literal?
@@ -1095,10 +1161,19 @@ impl Bm25StatisticsProvider for UnionStatistics<'_> {
 }
 
 fn spawn_commit_timer(indexes: Weak<TextIndexes>) {
+    let Some(signal) = indexes.upgrade().map(|i| i.maintenance_signal()) else {
+        return;
+    };
     std::thread::Builder::new()
         .name("ikigai-store text commit".into())
         .spawn(move || loop {
-            std::thread::sleep(COMMIT_INTERVAL);
+            let (flag, changed) = &*signal;
+            let pending = flag.lock().expect("text maintenance");
+            let (mut pending, _) = changed
+                .wait_timeout_while(pending, COMMIT_INTERVAL, |pending| !*pending)
+                .expect("text maintenance");
+            *pending = false;
+            drop(pending);
             match indexes.upgrade() {
                 Some(i) => i.maintain_writers(),
                 None => return,
@@ -1268,6 +1343,20 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_frees_a_place_when_the_pool_fills() {
+        let indexes = small_pool(2, Duration::from_secs(600));
+        let a = indexes.index_for("urn:g:a").unwrap().unwrap();
+        let b = indexes.index_for("urn:g:b").unwrap().unwrap();
+        let first = indexes.writer(&a).unwrap();
+        let second = indexes.writer(&b).unwrap();
+        assert_eq!(indexes.writers.count(), 2);
+        drop(first);
+        drop(second);
+        indexes.writers.wait_for_free_place(2);
+        assert!(indexes.writers.count() < 2);
+    }
+
+    #[test]
     fn a_write_reopens_the_least_recently_used_writer_and_keeps_its_documents() {
         let indexes = small_pool(2, Duration::from_secs(60));
         let [a, b, c] = ["urn:g:a", "urn:g:b", "urn:g:c"];
@@ -1287,6 +1376,66 @@ mod tests {
         assert_eq!(hits(&indexes, a, "third"), 1);
     }
 
+    fn wait_for_background_merge(indexes: &TextIndexes, graph: &str) {
+        let g = indexes.index_for(graph).unwrap().unwrap();
+        let queue = &indexes.rebuilds;
+        let mut state = queue.state.lock().unwrap();
+        while g.compact_queued.load(Ordering::SeqCst) {
+            state = queue.changed.wait(state).unwrap();
+        }
+    }
+
+    // Wait for automatic merges to settle without relying on a timer. Closing a
+    // writer in production intentionally does not wait for this.
+    fn settle_merges(indexes: &TextIndexes, graph: &str) -> usize {
+        let g = indexes.index_for(graph).unwrap().unwrap();
+        let mut lease = indexes.writer(&g).unwrap();
+        g.commit(lease.writer()).unwrap();
+        lease.wait_for_merges();
+        g.index.searchable_segment_ids().unwrap().len()
+    }
+
+    #[test]
+    fn automatic_merges_reduce_many_commits() {
+        let indexes = small_pool(3, Duration::from_secs(600));
+        let graph = "urn:g:single";
+        indexes.status(graph).unwrap();
+        for i in 0..128 {
+            insert(&indexes, graph, &format!("word{i}"));
+            assert_eq!(hits(&indexes, graph, &format!("word{i}")), 1);
+        }
+        assert!(settle_merges(&indexes, graph) <= 16);
+        for i in 0..128 {
+            assert_eq!(hits(&indexes, graph, &format!("word{i}")), 1);
+        }
+    }
+
+    #[test]
+    fn automatic_merges_reduce_commits_across_more_graphs_than_places() {
+        let indexes = small_pool(2, Duration::from_secs(600));
+        let graphs = ["urn:g:one", "urn:g:two", "urn:g:three"];
+        for graph in graphs {
+            indexes.status(graph).unwrap();
+        }
+        for i in 0..80 {
+            for graph in graphs {
+                insert(&indexes, graph, &format!("word{i}"));
+                assert_eq!(hits(&indexes, graph, &format!("word{i}")), 1);
+            }
+        }
+        for graph in graphs {
+            wait_for_background_merge(&indexes, graph);
+            let g = indexes.index_for(graph).unwrap().unwrap();
+            assert!(
+                g.index.searchable_segment_ids().unwrap().len() <= 16,
+                "{graph}"
+            );
+            for i in 0..80 {
+                assert_eq!(hits(&indexes, graph, &format!("word{i}")), 1);
+            }
+        }
+    }
+
     #[test]
     fn queued_builds_do_not_hold_the_store_open() {
         let indexes = small_pool(2, Duration::from_secs(60));
@@ -1296,9 +1445,12 @@ mod tests {
         {
             let mut state = queue.state.lock().unwrap();
             for _ in 0..1000 {
-                state
-                    .jobs
-                    .push_back((Arc::downgrade(&graph), Instant::now(), Duration::ZERO));
+                state.jobs.push_back((
+                    Arc::downgrade(&graph),
+                    Instant::now(),
+                    Duration::ZERO,
+                    false,
+                ));
             }
         }
         drop(graph);

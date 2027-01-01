@@ -36,7 +36,7 @@ fn files(d: &Path) -> (usize, u64) {
     (n, b)
 }
 #[test]
-#[ignore = "a measurement, up to 150 s in release"]
+#[ignore = "a measurement, up to 300 s in release"]
 fn segments_grow() {
     let dir = std::env::temp_dir().join(format!("word-segments-{}", std::process::id()));
     let k = Kernel::new(Arc::new(space(
@@ -100,7 +100,7 @@ fn segments_grow() {
             let fds = std::fs::read_dir("/dev/fd").unwrap().count();
             println!("after {} at {:.1?}: write p50/p95/max {:?}  search {:?}  files,bytes {:?} fds {fds}", n + 1, t.elapsed(), med(&mut w), med(&mut s), files(&dir));
         }
-        if t.elapsed() > Duration::from_secs(150) {
+        if t.elapsed() > Duration::from_secs(300) {
             println!("stopped at {n}");
             break;
         }
