@@ -96,6 +96,28 @@ the spaces bound over it (`DurableStore::spaces_bound`):
 That is still a property of the kernel and the reason to prefer one kernel per process
 where you can.
 
+## Upgrade from older versions
+
+If you use the `text-index` feature, keep your existing enrollment and index
+directory. No migration or manual rebuild is needed. A clean restart opens
+current indexes for reading without starting writers. Missing or stale indexes
+still rebuild from the RDF store in the background.
+
+Each store opens up to eight text writers by default. A writer closes after
+five idle seconds, checked once a second. When the last place is taken, maintenance
+commits and closes the least recently used idle writer. A write to that graph
+waits for the close to finish. A write can also need to close an idle writer or
+wait for a place if traffic fills the pool faster. Builds and compactions share
+at most seven places by default, leaving one for a write; a write to a graph being built is included by a later build.
+Tantivy merges segments automatically while a writer is open. If a closed writer
+leaves more than 16 segments, background maintenance retries a merge; closing a
+writer cancels unfinished merges without waiting. Sixteen is a cleanup threshold,
+not a hard limit: segments can accumulate while writes outpace merges or a merge
+fails. Searches still commit pending changes before reading.
+To change either setting, call `writer_limit` (minimum two; zero and one select
+two) or `writer_idle` on your `TextEnrollment`
+before passing it to `DurableStore::with_text_index`.
+
 ## What it binds
 
 | resource | verb | what it does | capability |
