@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Note how long each evaluation's own work ran, beside its `wait`, as the trace note
+  `eval=<ms>` (`budget::EVAL_NOTE`, ledger #5123, door tracing step 9). Whole milliseconds,
+  rounded up: it runs from the end of the wait (a read's work starting, an update taking the
+  write lock) until the caller heard, answered or refused, so a read stopped at its budget
+  notes the rest of that budget and never its overdue work. A request answered from the
+  cache, refused before admission, or refused before its work began (no slot, the overdue
+  cap, still queued for the writer) notes no `eval`. Each evaluation notes its own, so a
+  request that evaluates in several parts carries several, summed by the reader as `wait`
+  is. Nothing is noted off the trace path or on WebAssembly.
+
+Upgrade: additive. An older reader of the trace sees `eval` as one more `key=value` note. No
+API, configuration or stored data changes.
+
 ## 0.7.4
 
 - Open text index writers on demand. Each store keeps at most eight by default
