@@ -5,7 +5,9 @@
 - Open text index writers on demand. Each store keeps at most eight by default
   and closes them after five idle seconds, checked once a second. Configure
   these settings with `TextEnrollment::writer_limit` and `TextEnrollment::writer_idle`.
-  Existing indexes keep their format.
+  Existing indexes keep their format. Builds and compactions reserve a writer
+  place for writes; limits below two select two. Rebuilds use a bounded queue.
+  Automatic segment merges are disabled; explicit compaction merges segments.
 
 - On each successful writable open, keep the three newest rotated RocksDB diagnostic
   logs and remove older ones, including on the first open after upgrading. These logs

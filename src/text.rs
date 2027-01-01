@@ -24,11 +24,11 @@
 
 mod writers;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use oxigraph::model::{NamedNode, NamedOrBlankNode, Quad, Term};
 use oxigraph::store::Store;
@@ -115,10 +115,10 @@ impl TextEnrollment {
         Self::default()
     }
 
-    /// Limit open text writers per store (default 8, minimum 1). Writes
-    /// wait if every slot is in use. Zero selects the minimum.
+    /// Limit open text writers per store (default 8, minimum 2). One and zero
+    /// select two, reserving a place for writes while a build runs.
     pub fn writer_limit(mut self, limit: usize) -> Self {
-        self.writer_limit = limit.max(1);
+        self.writer_limit = limit.max(2);
         self
     }
 
@@ -285,6 +285,8 @@ struct GraphIndex {
     index: Index,
     reader: IndexReader,
     state: Mutex<IndexState>,
+    /// Set only while holding state; lets reads use the current index during compaction.
+    compacting: AtomicBool,
     /// Documents added or deleted since the last commit.
     pending: AtomicUsize,
     /// Bumped by every change, so a rebuild that raced a write knows to run again.
@@ -301,10 +303,25 @@ pub struct TextIndexes {
     schema: Schema,
     graphs: Mutex<HashMap<String, Arc<GraphIndex>>>,
     writers: writers::Writers,
+    rebuilds: Arc<RebuildQueue>,
     me: Weak<TextIndexes>,
     /// Builds that will add one document too many, to test the repair of a miscount.
     #[cfg(test)]
     faults: AtomicUsize,
+    #[cfg(test)]
+    finish_build_hook: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+#[derive(Default)]
+struct RebuildQueue {
+    state: Mutex<RebuildQueueState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct RebuildQueueState {
+    jobs: VecDeque<(Weak<GraphIndex>, Instant, Duration)>,
+    workers: usize,
 }
 
 impl std::fmt::Debug for TextIndexes {
@@ -358,9 +375,12 @@ impl TextIndexes {
             schema,
             graphs: Mutex::new(HashMap::new()),
             writers: writers::Writers::default(),
+            rebuilds: Arc::new(RebuildQueue::default()),
             me: me.clone(),
             #[cfg(test)]
             faults: AtomicUsize::new(0),
+            #[cfg(test)]
+            finish_build_hook: Mutex::new(None),
         });
         for graph in this.enrolled_graphs_in_store()? {
             this.index_for(&graph)?;
@@ -427,6 +447,7 @@ impl TextIndexes {
             } else {
                 IndexState::Stale
             }),
+            compacting: AtomicBool::new(false),
             pending: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             dir,
@@ -487,32 +508,57 @@ impl TextIndexes {
         self.spawn_rebuild_after(g, Duration::ZERO);
     }
 
-    /// Build `g` in the background after `wait`, and again with a growing wait for as long as
-    /// its builds fail and it stays stale: a failed build is retried, never left stale until
-    /// some broad write happens to mark it again (ledger #4448). The thread holds the indexes
-    /// only while a build runs, so closing the store is never held up by a wait.
+    /// Queue rebuilds without holding the store alive while they wait.
     fn spawn_rebuild_after(&self, g: Arc<GraphIndex>, wait: Duration) {
-        let me = self.me.clone();
-        std::thread::Builder::new()
-            .name("ikigai-store text rebuild".into())
-            .spawn(move || {
-                let mut wait = wait;
-                loop {
-                    if !wait.is_zero() {
-                        std::thread::sleep(wait);
-                        if *g.state.lock().expect("text index state") != IndexState::Stale {
+        let queue = &self.rebuilds;
+        let mut state = queue.state.lock().expect("text rebuild queue");
+        state
+            .jobs
+            .push_back((Arc::downgrade(&g), Instant::now() + wait, wait));
+        if state.workers < self.enrollment.writer_limit - 1 {
+            state.workers += 1;
+            let queue = Arc::clone(queue);
+            let owner = self.me.clone();
+            if std::thread::Builder::new()
+                .name("ikigai-store text rebuild".into())
+                .spawn(move || loop {
+                    let mut state = queue.state.lock().expect("text rebuild queue");
+                    let job = loop {
+                        if owner.strong_count() == 0 || state.jobs.is_empty() {
+                            state.workers -= 1;
                             return;
                         }
+                        let now = Instant::now();
+                        if let Some(i) = state.jobs.iter().position(|(_, at, _)| *at <= now) {
+                            break state.jobs.remove(i).expect("queued rebuild");
+                        }
+                        let next = state.jobs.iter().map(|(_, at, _)| *at).min().unwrap();
+                        (state, _) = queue
+                            .changed
+                            .wait_timeout(
+                                state,
+                                next.saturating_duration_since(now)
+                                    .min(Duration::from_secs(1)),
+                            )
+                            .expect("text rebuild queue");
+                    };
+                    drop(state);
+                    let (graph, _, wait) = job;
+                    let (Some(me), Some(g)) = (owner.upgrade(), graph.upgrade()) else {
+                        continue;
+                    };
+                    if *g.state.lock().expect("text index state") == IndexState::Stale
+                        && me.rebuild(&g).is_err()
+                    {
+                        me.spawn_rebuild_after(g, (wait * 2).clamp(RETRY_FIRST, RETRY_LONGEST));
                     }
-                    let Some(me) = me.upgrade() else { return };
-                    if me.rebuild(&g).is_ok() {
-                        return;
-                    }
-                    drop(me);
-                    wait = (wait * 2).clamp(RETRY_FIRST, RETRY_LONGEST);
-                }
-            })
-            .ok();
+                })
+                .is_err()
+            {
+                state.workers -= 1;
+            }
+        }
+        queue.changed.notify_all();
     }
 
     /// Does the reader hold one document per enrolled literal?
@@ -538,15 +584,24 @@ impl TextIndexes {
     fn rebuild(&self, g: &Arc<GraphIndex>) -> Result<usize, String> {
         let mut miscounts = 0;
         loop {
-            {
+            let started = loop {
                 let mut state = g.state.lock().expect("text index state");
                 if *state == IndexState::Building {
                     return Ok(0);
                 }
-                *state = IndexState::Building;
-            }
-            let started = g.generation.load(Ordering::SeqCst);
+                if !g.compacting.load(Ordering::SeqCst) {
+                    *state = IndexState::Building;
+                    break g.generation.load(Ordering::SeqCst);
+                }
+                drop(state);
+                std::thread::sleep(Duration::from_millis(10));
+            };
             let result = self.fill(g);
+            #[cfg(test)]
+            if let Some((reached, resume)) = self.finish_build_hook.lock().unwrap().take() {
+                reached.send(()).unwrap();
+                resume.recv().unwrap();
+            }
             // Read before the generation is checked, so a write after this read is seen there.
             let held = g.reader.searcher().num_docs();
             let mut state = g.state.lock().expect("text index state");
@@ -580,7 +635,7 @@ impl TextIndexes {
 
     fn fill(&self, g: &Arc<GraphIndex>) -> Result<usize, String> {
         let graph = NamedNode::new(g.graph.as_str()).map_err(ix)?;
-        let mut lease = self.writer(g)?;
+        let mut lease = self.background_writer(g)?;
         let writer = lease.writer();
         // ★ Drop what the writer holds uncommitted first (ledger #4448): tantivy's
         // `delete_all_documents` clears only committed segments, so a document a scoped write
@@ -610,6 +665,8 @@ impl TextIndexes {
         writer.commit().map_err(ix)?;
         g.reader.reload().map_err(ix)?;
         g.pending.store(0, Ordering::SeqCst);
+        // A completed build leaves its place free for future writes.
+        lease.close();
         Ok(n)
     }
 
@@ -652,8 +709,20 @@ impl TextIndexes {
         if !removed.iter().chain(added).any(|q| self.indexes_literal(q)) {
             return;
         }
+        let mut state = g.state.lock().expect("text index state");
+        g.generation.fetch_add(1, Ordering::SeqCst);
+        if g.compacting.load(Ordering::SeqCst) {
+            if *state == IndexState::Ready {
+                *state = IndexState::Stale;
+            }
+            return;
+        }
+        if *state != IndexState::Ready {
+            return;
+        }
         let mut changed = 0;
         let Ok(mut lease) = self.writer(&g) else {
+            drop(state);
             self.mark_stale(&g);
             return;
         };
@@ -669,6 +738,7 @@ impl TextIndexes {
                 // Re-adding a quad replaces its document under the same key.
                 writer.delete_term(IxTerm::from_field_text(self.fields.key, &key));
                 if writer.add_document(doc).is_err() {
+                    drop(state);
                     self.mark_stale(&g);
                     return;
                 }
@@ -677,13 +747,12 @@ impl TextIndexes {
         }
         // Keep the lease through the count so no build or commit can run
         // between the documents and their count (ledger #4448).
-        g.generation.fetch_add(1, Ordering::SeqCst);
         g.pending.fetch_add(changed, Ordering::SeqCst);
     }
 
     fn mark_stale(&self, g: &Arc<GraphIndex>) {
-        g.generation.fetch_add(1, Ordering::SeqCst);
         let mut state = g.state.lock().expect("text index state");
+        g.generation.fetch_add(1, Ordering::SeqCst);
         if *state == IndexState::Ready {
             *state = IndexState::Stale;
         }
@@ -726,16 +795,20 @@ impl TextIndexes {
         let Some(g) = self.index_for(graph)? else {
             return Ok(None);
         };
-        g.generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let _state = g.state.lock().expect("text index state");
+            g.generation.fetch_add(1, Ordering::SeqCst);
+        }
         // Wait out a background rebuild already running, then run one of our own.
         loop {
-            let state = *g.state.lock().expect("text index state");
-            if state != IndexState::Building {
+            let mut state = g.state.lock().expect("text index state");
+            if *state != IndexState::Building {
+                *state = IndexState::Stale;
                 break;
             }
+            drop(state);
             std::thread::sleep(Duration::from_millis(10));
         }
-        *g.state.lock().expect("text index state") = IndexState::Stale;
         let built = self.rebuild(&g);
         if built.is_err() {
             self.spawn_rebuild_after(Arc::clone(&g), RETRY_FIRST);
@@ -750,18 +823,44 @@ impl TextIndexes {
         let Some(g) = self.index_for(graph)? else {
             return Ok(None);
         };
-        let mut lease = self.writer(&g)?;
-        let writer = lease.writer();
-        g.pending.fetch_add(1, Ordering::SeqCst);
-        g.commit(writer)?;
-        let ids = g.index.searchable_segment_ids().map_err(ix)?;
-        let merged = ids.len();
-        if !ids.is_empty() {
-            writer.merge(&ids).wait().map_err(ix)?;
+        // While compaction owns the writer, writes only advance the generation.
+        // A raced write is incorporated by a subsequent rebuild.
+        let started = loop {
+            let state = g.state.lock().expect("text index state");
+            if *state != IndexState::Building && !g.compacting.load(Ordering::SeqCst) {
+                g.compacting.store(true, Ordering::SeqCst);
+                break g.generation.load(Ordering::SeqCst);
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let result = (|| {
+            let mut lease = self.background_writer(&g)?;
+            let writer = lease.writer();
+            g.pending.fetch_add(1, Ordering::SeqCst);
+            g.commit(writer)?;
+            let ids = g.index.searchable_segment_ids().map_err(ix)?;
+            let merged = ids.len();
+            if !ids.is_empty() {
+                writer.merge(&ids).wait().map_err(ix)?;
+            }
+            writer.garbage_collect_files().wait().map_err(ix)?;
+            g.reader.reload().map_err(ix)?;
+            Ok(merged)
+        })();
+        let mut state = g.state.lock().expect("text index state");
+        g.compacting.store(false, Ordering::SeqCst);
+        let needs_rebuild = result.is_err()
+            || g.generation.load(Ordering::SeqCst) != started
+            || *state == IndexState::Stale;
+        if needs_rebuild && *state != IndexState::Building {
+            *state = IndexState::Stale;
         }
-        writer.garbage_collect_files().wait().map_err(ix)?;
-        g.reader.reload().map_err(ix)?;
-        Ok(Some(merged))
+        drop(state);
+        if needs_rebuild {
+            self.spawn_rebuild(Arc::clone(&g));
+        }
+        result.map(Some)
     }
 
     /// The text of `urn:iki:store:text-index:graph:{graph}`.
@@ -1189,11 +1288,174 @@ mod tests {
     }
 
     #[test]
+    fn queued_builds_do_not_hold_the_store_open() {
+        let indexes = small_pool(2, Duration::from_secs(60));
+        let graph = indexes.index_for("urn:g:a").unwrap().unwrap();
+        let queue = Arc::clone(&indexes.rebuilds);
+        let weak = Arc::downgrade(&indexes);
+        {
+            let mut state = queue.state.lock().unwrap();
+            for _ in 0..1000 {
+                state
+                    .jobs
+                    .push_back((Arc::downgrade(&graph), Instant::now(), Duration::ZERO));
+            }
+        }
+        drop(graph);
+        drop(indexes);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(queue.state.lock().unwrap().jobs.len(), 1000);
+    }
+
+    #[test]
+    fn write_completes_while_a_build_holds_a_place() {
+        let indexes = small_pool(2, Duration::from_secs(60));
+        let a = indexes.index_for("urn:g:a").unwrap().unwrap();
+        indexes.status("urn:g:b").unwrap();
+        let build = indexes.background_writer(&a).unwrap();
+        std::thread::scope(|scope| {
+            let (send, recv) = std::sync::mpsc::channel();
+            let indexes = &indexes;
+            scope.spawn(move || {
+                insert(indexes, "urn:g:b", "waiting");
+                send.send(()).unwrap();
+            });
+            recv.recv()
+                .expect("write completes while build holds its place");
+            drop(build);
+        });
+    }
+
+    #[test]
+    fn waiting_write_precedes_waiting_build() {
+        let indexes = small_pool(2, Duration::from_secs(60));
+        let graphs: Vec<_> = (0..4)
+            .map(|i| indexes.index_for(&format!("urn:g:{i}")).unwrap().unwrap())
+            .collect();
+        let build = indexes.background_writer(&graphs[0]).unwrap();
+        let occupied = indexes.writer(&graphs[1]).unwrap();
+        std::thread::scope(|scope| {
+            let (write_done, write_received) = std::sync::mpsc::channel();
+            let (release_write, wait_release) = std::sync::mpsc::channel();
+            let index = &indexes;
+            let graph = &graphs[2];
+            let waiting_build = scope.spawn(move || index.background_writer(graph).unwrap());
+            while indexes.writers.waiting().1 == 0 {
+                std::thread::yield_now();
+            }
+            let index = &indexes;
+            let graph = &graphs[3];
+            let write = scope.spawn(move || {
+                let _lease = index.writer(graph).unwrap();
+                write_done.send(()).unwrap();
+                wait_release.recv().unwrap();
+            });
+            while indexes.writers.waiting().0 == 0 {
+                std::thread::yield_now();
+            }
+            drop(build);
+            write_received.recv().unwrap();
+            drop(occupied);
+            drop(waiting_build.join().unwrap());
+            release_write.send(()).unwrap();
+            write.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn write_during_build_is_rebuilt_before_ready() {
+        let indexes = small_pool(2, Duration::from_secs(60));
+        let g = indexes.index_for("urn:g:a").unwrap().unwrap();
+        *g.state.lock().unwrap() = IndexState::Stale;
+        let (reached, at_finish) = std::sync::mpsc::channel();
+        let (resume, continue_build) = std::sync::mpsc::channel();
+        *indexes.finish_build_hook.lock().unwrap() = Some((reached, continue_build));
+        std::thread::scope(|scope| {
+            let index = &indexes;
+            let graph = &g;
+            let build = scope.spawn(move || index.rebuild(graph).unwrap());
+            at_finish.recv().unwrap();
+            insert(&indexes, "urn:g:a", "duringbuild");
+            resume.send(()).unwrap();
+            build.join().unwrap();
+        });
+        assert_eq!(hits(&indexes, "urn:g:a", "duringbuild"), 1);
+    }
+
+    #[test]
+    fn write_to_building_graph_does_not_checkout_its_writer() {
+        let indexes = small_pool(2, Duration::from_secs(60));
+        let g = indexes.index_for("urn:g:a").unwrap().unwrap();
+        let lease = indexes.background_writer(&g).unwrap();
+        *g.state.lock().unwrap() = IndexState::Building;
+        std::thread::scope(|scope| {
+            let (sent, received) = std::sync::mpsc::channel();
+            let index = &indexes;
+            scope.spawn(move || {
+                insert(index, "urn:g:a", "queuedwrite");
+                sent.send(()).unwrap();
+            });
+            received.recv().unwrap();
+        });
+        assert_eq!(g.pending.load(Ordering::SeqCst), 0);
+        drop(lease);
+        *g.state.lock().unwrap() = IndexState::Stale;
+        indexes.rebuild(&g).unwrap();
+        assert_eq!(hits(&indexes, "urn:g:a", "queuedwrite"), 1);
+    }
+
+    #[test]
+    fn write_during_compaction_does_not_wait_for_the_writer() {
+        let indexes = small_pool(2, Duration::from_secs(60));
+        indexes.status("urn:g:a").unwrap();
+        insert(&indexes, "urn:g:a", "before");
+        let g = indexes.index_for("urn:g:a").unwrap().unwrap();
+        assert_eq!(hits(&indexes, "urn:g:a", "before"), 1);
+        let lease = indexes.background_writer(&g).unwrap();
+        {
+            let _state = g.state.lock().unwrap();
+            g.compacting.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(hits(&indexes, "urn:g:a", "before"), 1);
+        std::thread::scope(|scope| {
+            let (sent, received) = std::sync::mpsc::channel();
+            let index = &indexes;
+            scope.spawn(move || {
+                insert(index, "urn:g:a", "duringcompaction");
+                sent.send(()).unwrap();
+            });
+            received.recv().unwrap();
+        });
+        assert_eq!(*g.state.lock().unwrap(), IndexState::Stale);
+        drop(lease);
+        {
+            let _state = g.state.lock().unwrap();
+            g.compacting.store(false, Ordering::SeqCst);
+        }
+        indexes.rebuild(&g).unwrap();
+        assert_eq!(hits(&indexes, "urn:g:a", "duringcompaction"), 1);
+    }
+
+    #[test]
+    fn limit_one_reserves_a_write_place() {
+        let indexes = small_pool(1, Duration::from_secs(60));
+        assert_eq!(indexes.enrollment.writer_limit, 2);
+        let g = indexes.index_for("urn:g:a").unwrap().unwrap();
+        let build = indexes.background_writer(&g).unwrap();
+        indexes.status("urn:g:b").unwrap();
+        insert(&indexes, "urn:g:b", "reserved");
+        drop(build);
+        assert_eq!(hits(&indexes, "urn:g:b", "reserved"), 1);
+    }
+
+    #[test]
     fn a_write_waits_for_a_busy_slot() {
         let indexes = small_pool(1, Duration::from_secs(60));
         let a = indexes.index_for("urn:g:a").unwrap().unwrap();
         indexes.status("urn:g:b").unwrap();
         let lease = indexes.writer(&a).unwrap();
+        let c = indexes.index_for("urn:g:c").unwrap().unwrap();
+        let other = indexes.writer(&c).unwrap();
         std::thread::scope(|scope| {
             let (send, recv) = std::sync::mpsc::channel();
             let indexes = &indexes;
@@ -1205,8 +1467,9 @@ mod tests {
                 recv.recv_timeout(Duration::from_millis(50)),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             );
-            assert_eq!(indexes.writers.count(), 1);
+            assert_eq!(indexes.writers.count(), 2);
             drop(lease);
+            drop(other);
             recv.recv_timeout(Duration::from_secs(10)).unwrap();
         });
         assert_eq!(hits(&indexes, "urn:g:b", "waiting"), 1);
@@ -1235,7 +1498,17 @@ mod tests {
             assert_eq!(hits(&indexes, GRAPH, "before"), 1);
             assert_eq!(indexes.writers.peak(), 0, "clean restart and search");
             indexes.rebuild_now(GRAPH).unwrap();
-            indexes.rebuild_now("urn:example:ledger:other").unwrap();
+            drop(indexes.writer(&graph).unwrap());
+            let other = indexes
+                .index_for("urn:example:ledger:other")
+                .unwrap()
+                .unwrap();
+            let third = indexes
+                .index_for("urn:example:ledger:third")
+                .unwrap()
+                .unwrap();
+            drop(indexes.writer(&other).unwrap());
+            drop(indexes.writer(&third).unwrap());
             assert!(indexes.checkout(&graph, false).unwrap().is_none());
             assert_eq!(hits(&indexes, GRAPH, "before"), 1);
             let old = indexes.store.iter().next().unwrap().unwrap();
@@ -1291,6 +1564,10 @@ mod tests {
                 .predicate(TITLE),
         )
         .unwrap();
+        let unclean = std::env::var("TEXT_UNCLEAN").unwrap_or_default();
+        if unclean == "crash" {
+            std::process::exit(73);
+        }
         for i in 0..graphs {
             let graph = NamedNode::new(format!("urn:g:{i}")).unwrap();
             if seed {
@@ -1306,7 +1583,7 @@ mod tests {
                     .unwrap();
             }
             let g = indexes.index_for(graph.as_str()).unwrap().unwrap();
-            if seed {
+            if seed || unclean == "measure" {
                 while *g.state.lock().unwrap() != IndexState::Ready {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -1315,7 +1592,9 @@ mod tests {
             assert_eq!(g.reader.searcher().num_docs(), 835);
         }
         if !seed {
-            assert_eq!(indexes.writers.peak(), 0);
+            if unclean != "measure" {
+                assert_eq!(indexes.writers.peak(), 0);
+            }
             println!("ready {}", std::process::id());
             std::thread::sleep(Duration::from_secs(10));
         }

@@ -105,9 +105,13 @@ still rebuild from the RDF store in the background.
 
 Each store opens up to eight text writers by default. A writer closes after
 five idle seconds, checked once a second. At the limit, a write commits and
-closes the least recently used idle writer or waits if all writers are busy.
-Searches still commit pending changes before reading. To change either setting,
-call `writer_limit` (minimum one) or `writer_idle` on your `TextEnrollment`
+closes the least recently used idle writer or waits for a place if all are busy.
+Builds and compactions share at most seven places by default, leaving
+one for a write; a write to a graph being built is included by a later build.
+Automatic segment merges are disabled, so unmerged segments remain until an
+explicit compaction. Searches still commit pending changes before reading.
+To change either setting, call `writer_limit` (minimum two; zero and one select
+two) or `writer_idle` on your `TextEnrollment`
 before passing it to `DurableStore::with_text_index`.
 
 ## What it binds
