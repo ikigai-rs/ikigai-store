@@ -885,7 +885,10 @@ impl DurableStore {
     ///
     /// Notes on `inv` how long the evaluation waited before its own work began, as
     /// [`WAIT_NOTE`](crate::budget::WAIT_NOTE) in whole milliseconds rounded up, whenever it
-    /// went through admission, answered or refused (ledger #4728). A no-op off the trace path.
+    /// went through admission, answered or refused (ledger #4728); and beside it, whenever its
+    /// own work began, how long that work ran until its caller heard, as
+    /// [`EVAL_NOTE`](crate::budget::EVAL_NOTE) in whole milliseconds rounded up (ledger #5123).
+    /// A no-op off the trace path.
     pub(crate) fn evaluate<T, F>(
         &self,
         inv: &Invocation<'_>,
@@ -898,18 +901,25 @@ impl DurableStore {
         T: Send + 'static,
         F: FnOnce(&Deadline) -> Result<T> + Send + 'static,
     {
-        let (result, waited) = self.admit(text, write, inv.capability, requested, work);
-        if let Some(waited) = waited {
+        let (result, timed) = self.admit(text, write, inv.capability, requested, work);
+        if let Some(timed) = timed {
             inv.trace_note(
                 crate::budget::WAIT_NOTE,
-                crate::budget::whole_ms_up(waited).to_string(),
+                crate::budget::whole_ms_up(timed.waited).to_string(),
             );
+            // Only when its own work began (ledger #5123): never derived, never `eval=0`.
+            if let Some(evaluated) = timed.evaluated {
+                inv.trace_note(
+                    crate::budget::EVAL_NOTE,
+                    crate::budget::whole_ms_up(evaluated).to_string(),
+                );
+            }
         }
         result
     }
 
     /// [`evaluate`](Self::evaluate) for a caller holding `capability`, handing back the wait
-    /// instead of noting it: `None` when the evaluation never reached admission.
+    /// and the evaluation instead of noting them: `None` when it never reached admission.
     pub(crate) fn admit<T, F>(
         &self,
         text: &str,
@@ -917,7 +927,7 @@ impl DurableStore {
         capability: &Capability,
         requested: Option<&str>,
         work: F,
-    ) -> (Result<T>, Option<std::time::Duration>)
+    ) -> (Result<T>, Option<crate::budget::Timed>)
     where
         T: Send + 'static,
         F: FnOnce(&Deadline) -> Result<T> + Send + 'static,
@@ -2483,7 +2493,7 @@ mod tests {
     /// first; root is the host, so no share or reserve is in the way.
     mod wait_note {
         use super::*;
-        use crate::budget::WAIT_NOTE;
+        use crate::budget::{EVAL_NOTE, WAIT_NOTE};
         use futures::executor::block_on;
         use ikigai_core::{
             EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType, Representation, Request,
@@ -2515,7 +2525,7 @@ mod tests {
             requested: Option<&'static str>,
             busy: Duration,
             traced: bool,
-        ) -> (Result<Representation>, Vec<String>) {
+        ) -> (Result<Representation>, Vec<String>, Vec<String>) {
             let door = store.clone();
             let endpoint = FnEndpoint::new("evaluate", move |inv| {
                 let writes = Arc::clone(&door.writes);
@@ -2537,17 +2547,19 @@ mod tests {
                 block_on(kernel.issue(request, &Capability::root()))
             };
             let events = collect.0.lock().unwrap();
-            let notes = events
-                .iter()
-                .flat_map(|e| e.notes.iter())
-                .filter(|(k, _)| k == WAIT_NOTE)
-                .map(|(_, v)| v.clone())
-                .collect();
-            (result, notes)
+            let noted = |key: &str| -> Vec<String> {
+                events
+                    .iter()
+                    .flat_map(|e| e.notes.iter())
+                    .filter(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+                    .collect()
+            };
+            (result, noted(WAIT_NOTE), noted(EVAL_NOTE))
         }
 
         fn ms(notes: &[String]) -> u64 {
-            assert_eq!(notes.len(), 1, "one wait note: {notes:?}");
+            assert_eq!(notes.len(), 1, "one note: {notes:?}");
             notes[0].parse().unwrap()
         }
 
@@ -2574,10 +2586,14 @@ mod tests {
 
         #[test]
         fn a_read_that_did_not_queue_notes_zero() {
-            let (answer, notes) =
+            let (answer, notes, evals) =
                 through_a_door(&store(), false, None, Duration::from_millis(30), true);
             answer.unwrap();
             assert_eq!(notes, vec!["0".to_string()], "its own 30 ms are not a wait");
+            // ★ Ledger #5123: they are its evaluation.
+            let evaluated = ms(&evals);
+            // At least its own work; the upper bound allows for a coarse timer.
+            assert!((30..30 + 600).contains(&evaluated), "eval {evaluated} ms");
         }
 
         #[test]
@@ -2585,7 +2601,7 @@ mod tests {
             let store = store();
             let asked = Instant::now();
             let holder = hold(&store, false, Duration::from_millis(250));
-            let (answer, notes) =
+            let (answer, notes, evals) =
                 through_a_door(&store, false, None, Duration::from_millis(600), true);
             answer.unwrap();
             holder.join().unwrap();
@@ -2596,23 +2612,31 @@ mod tests {
                 "waited {waited} ms behind a 250 ms hold ({} ms in all)",
                 asked.elapsed().as_millis()
             );
+            // ★ Ledger #5123: its own 600 ms are its evaluation, and never the hold.
+            let evaluated = ms(&evals);
+            assert!(
+                (600..600 + 600).contains(&evaluated),
+                "evaluated {evaluated} ms of 600 ms of work after waiting {waited} ms"
+            );
         }
 
         #[test]
         fn a_read_refused_for_want_of_a_slot_notes_its_budget() {
             let store = store();
             let holder = hold(&store, false, Duration::from_millis(400));
-            let (answer, notes) = through_a_door(&store, false, Some("100"), Duration::ZERO, true);
+            let (answer, notes, evals) =
+                through_a_door(&store, false, Some("100"), Duration::ZERO, true);
             assert!(matches!(answer, Err(Error::Unavailable(_))), "{answer:?}");
             holder.join().unwrap();
             assert_eq!(notes, vec!["100".to_string()]);
+            assert!(evals.is_empty(), "refused before it started: {evals:?}");
         }
 
         #[test]
         fn an_update_queued_behind_another_notes_its_queue_time() {
             let store = store();
             let holder = hold(&store, true, Duration::from_millis(250));
-            let (answer, notes) =
+            let (answer, notes, evals) =
                 through_a_door(&store, true, None, Duration::from_millis(600), true);
             answer.unwrap();
             holder.join().unwrap();
@@ -2621,28 +2645,96 @@ mod tests {
                 (150..=250 + 100).contains(&waited),
                 "waited {waited} ms behind a 250 ms update"
             );
+            // ★ Ledger #5123: from taking the lock, its own 600 ms.
+            let evaluated = ms(&evals);
+            assert!((600..600 + 600).contains(&evaluated), "eval {evaluated} ms");
             // Not queued: rounded up from the microseconds it took to reach the lock.
-            let (answer, notes) =
+            let (answer, notes, evals) =
                 through_a_door(&store, true, None, Duration::from_millis(100), true);
             answer.unwrap();
             assert!(ms(&notes) < 50, "{notes:?}");
+            assert!((100..100 + 600).contains(&ms(&evals)), "{evals:?}");
         }
 
         #[test]
         fn an_update_refused_while_queued_notes_its_budget() {
             let store = store();
             let holder = hold(&store, true, Duration::from_millis(400));
-            let (answer, notes) = through_a_door(&store, true, Some("100"), Duration::ZERO, true);
+            let (answer, notes, evals) =
+                through_a_door(&store, true, Some("100"), Duration::ZERO, true);
             assert!(matches!(answer, Err(Error::Timeout(_))), "{answer:?}");
             holder.join().unwrap();
             assert_eq!(notes, vec!["100".to_string()]);
+            assert!(
+                evals.is_empty(),
+                "still queued, it evaluated nothing: {evals:?}"
+            );
+        }
+
+        /// ★ Ledger #5123: a read stopped by its time limit notes the rest of its budget, not
+        /// the work oxigraph goes on with after its caller was refused.
+        #[test]
+        fn a_read_stopped_by_its_budget_notes_the_rest_of_it() {
+            let (answer, notes, evals) = through_a_door(
+                &store(),
+                false,
+                Some("100"),
+                Duration::from_millis(1500),
+                true,
+            );
+            assert!(
+                matches!(answer, Err(Error::OverBudget { .. })),
+                "{answer:?}"
+            );
+            assert_eq!(notes, vec!["0".to_string()]);
+            // The rest of its 100 ms budget, never its 1.5 s of overdue work (the upper bound
+            // allows for a coarse timer).
+            let evaluated = ms(&evals);
+            assert!((90..100 + 600).contains(&evaluated), "eval {evaluated} ms");
+        }
+
+        /// ★ Ledger #5123: an update stopped by its time limit after it took the lock notes
+        /// its evaluation until its caller was refused.
+        #[test]
+        fn an_update_stopped_by_its_budget_notes_the_rest_of_it() {
+            let (answer, notes, evals) = through_a_door(
+                &store(),
+                true,
+                Some("100"),
+                Duration::from_millis(1500),
+                true,
+            );
+            assert!(
+                matches!(answer, Err(Error::OverBudget { .. })),
+                "{answer:?}"
+            );
+            let (waited, evaluated) = (ms(&notes), ms(&evals));
+            assert!(waited < 50, "wait {waited} ms");
+            assert!(
+                (90..100 + 600).contains(&(waited + evaluated)),
+                "wait {waited} + eval {evaluated} ms of a 100 ms budget"
+            );
+        }
+
+        /// ★ Ledger #5123: a request refused before admission notes neither.
+        #[test]
+        fn a_request_refused_before_admission_notes_nothing() {
+            let (answer, notes, evals) =
+                through_a_door(&store(), false, Some("soon"), Duration::ZERO, true);
+            assert!(
+                matches!(answer, Err(Error::InvalidArgument { .. })),
+                "{answer:?}"
+            );
+            assert!(notes.is_empty() && evals.is_empty(), "{notes:?} {evals:?}");
         }
 
         #[test]
         fn an_untraced_request_records_nothing() {
-            let (answer, notes) = through_a_door(&store(), false, None, Duration::ZERO, false);
+            let (answer, notes, evals) =
+                through_a_door(&store(), false, None, Duration::ZERO, false);
             answer.unwrap();
             assert!(notes.is_empty(), "{notes:?}");
+            assert!(evals.is_empty(), "{evals:?}");
         }
     }
 }

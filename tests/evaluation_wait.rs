@@ -6,13 +6,17 @@
 //! began. Through the real doors only; the tests that hold a slot or queue an update behind
 //! another are unit tests in `src/store.rs`, which can reach the store's admission directly.
 //! On main at 38a05c8 (0.7.1) every test here that looks for the note fails: no door noted it.
+//!
+//! Beside it, `eval=<ms>` (ledger #5123, design: ikigai-gonk `docs/design/door-tracing.md`,
+//! section 9, step 9): how long the evaluation's own work ran, noted only when it began. On
+//! main at f82602a (0.7.4) every test here that looks for `eval` fails: no door noted it.
 
 use futures::executor::block_on;
 use ikigai_core::{
     ArgRef, AsyncFnEndpoint, Capability, Exact, Iri, Kernel, ReprType, Representation, Request,
     TraceEvent, Tracer, Verb,
 };
-use ikigai_store::budget::WAIT_NOTE;
+use ikigai_store::budget::{EVAL_NOTE, WAIT_NOTE};
 use ikigai_store::{space, DurableStore};
 use std::sync::{Arc, Mutex};
 
@@ -62,12 +66,36 @@ fn traced(kernel: &Kernel, request: Request) -> Vec<TraceEvent> {
 }
 
 fn waits(event: &TraceEvent) -> Vec<&str> {
+    noted(event, WAIT_NOTE)
+}
+
+fn evals(event: &TraceEvent) -> Vec<&str> {
+    noted(event, EVAL_NOTE)
+}
+
+fn noted<'a>(event: &'a TraceEvent, key: &str) -> Vec<&'a str> {
     event
         .notes
         .iter()
-        .filter(|(k, _)| k == WAIT_NOTE)
+        .filter(|(k, _)| k == key)
         .map(|(_, v)| v.as_str())
         .collect()
+}
+
+fn select_event(events: &[TraceEvent]) -> &TraceEvent {
+    events
+        .iter()
+        .find(|e| e.target == SELECT)
+        .expect("the select door was traced")
+}
+
+/// One `eval` note, a whole number of milliseconds of at least 1.
+fn one_eval(event: &TraceEvent) -> u64 {
+    let evals = evals(event);
+    assert_eq!(evals.len(), 1, "{:?}", event.notes);
+    let ms: u64 = evals[0].parse().expect("whole milliseconds");
+    assert!(ms >= 1, "rounded up, never eval=0: {:?}", event.notes);
+    ms
 }
 
 #[test]
@@ -106,6 +134,85 @@ fn the_notes_of_a_two_read_request_reach_one_tracer() {
         parent.notes
     );
     assert!(reads.iter().all(|r| r.parent == Some(parent.span)));
+}
+
+#[test]
+fn the_eval_note_is_named_eval() {
+    assert_eq!(EVAL_NOTE, "eval");
+}
+
+#[test]
+fn a_read_that_evaluated_notes_eval_beside_wait() {
+    let events = traced(&kernel(), select_request("SELECT (1 AS ?a) WHERE {}"));
+    let event = select_event(&events);
+    assert_eq!(waits(event), vec!["0"], "{:?}", event.notes);
+    one_eval(event);
+}
+
+#[test]
+fn a_read_answered_from_the_cache_notes_neither() {
+    let kernel = kernel();
+    let query = "SELECT (3 AS ?c) WHERE {}";
+    let first = traced(&kernel, select_request(query));
+    one_eval(select_event(&first));
+    assert!(
+        kernel.is_cached(&select_request(query), &Capability::root()),
+        "the first answer was cached"
+    );
+    let second = traced(&kernel, select_request(query));
+    for event in &second {
+        assert!(
+            evals(event).is_empty() && waits(event).is_empty(),
+            "a cached answer evaluated nothing: {:?}",
+            event.notes
+        );
+    }
+}
+
+#[test]
+fn a_read_refused_before_admission_notes_neither() {
+    let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+    let request = select_request("SELECT (1 AS ?a) WHERE {}")
+        .with_arg("budget", ArgRef::Inline(b"soon".to_vec()));
+    let answer = block_on(kernel().issue_traced(request, &Capability::root(), collect.clone()));
+    assert!(answer.is_err());
+    let events = collect.0.lock().unwrap();
+    for event in events.iter() {
+        assert!(
+            evals(event).is_empty() && waits(event).is_empty(),
+            "{:?}",
+            event.notes
+        );
+    }
+}
+
+#[test]
+fn a_query_refused_by_its_own_evaluation_notes_eval() {
+    // It reached its work, which refused it: that work is an evaluation.
+    let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+    let answer = block_on(kernel().issue_traced(
+        select_request("SELECT WHERE {"),
+        &Capability::root(),
+        collect.clone(),
+    ));
+    assert!(answer.is_err());
+    let events = collect.0.lock().unwrap();
+    one_eval(select_event(&events));
+}
+
+#[test]
+fn each_read_of_a_two_read_request_notes_its_own_eval() {
+    let events = traced(
+        &kernel(),
+        Request::new(Verb::Source, Iri::parse(TWO_READS).unwrap()),
+    );
+    let reads: Vec<&TraceEvent> = events.iter().filter(|e| e.target == SELECT).collect();
+    assert_eq!(reads.len(), 2, "{events:?}");
+    for read in &reads {
+        one_eval(read);
+    }
+    let parent = events.iter().find(|e| e.target == TWO_READS).unwrap();
+    assert!(evals(parent).is_empty(), "{:?}", parent.notes);
 }
 
 #[test]
